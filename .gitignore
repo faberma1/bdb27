@@ -1,0 +1,28 @@
+# R and RStudio session/temp files
+.Rhistory
+.Rapp.history
+.RData
+.RDataTmp
+.Ruserdata
+.Rproj.user/
+
+# Large data files or competition folder
+*.csv
+*.parquet
+*.zip
+nfl-big-data-bowl-2027/
+
+# Local environment files and secrets
+.env
+*.Renviron
+
+# old files
+bdbEDA.Rmd
+by_pos.png
+athl_prod.png
+te_snaps_per_season.png
+te_rec_yards_per_season.png
+te_tprr_norm.png
+wr_snaps_per_season.png
+wr_rec_yards_per_season.png
+wr_tprr_norm.png

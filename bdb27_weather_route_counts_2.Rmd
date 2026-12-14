@@ -1,0 +1,806 @@
+---
+title: "BDB 2027: Weather Flags and WR/TE Route Counts"
+author: "Shane Faberman"
+output: pdf_document
+header-includes:
+  - \usepackage{longtable}
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE)
+```
+
+## 0. Setup
+
+Goal: before comparing any movement metrics, check whether wet, freezing and windy
+games have enough WR/TE routes, players and **unique games** to analyze.
+
+```{r libraries}
+# install.packages(c("nflreadr", "dplyr", "tidyr", "stringr", "knitr"))
+library(tidyverse)
+library(knitr)
+library(nflreadr)
+
+data_dir <- "/Users/shanefaberman/Downloads/nfl-big-data-bowl-2027"
+
+# Thresholds (starting points, change here)
+freezing_max_f <- 32   # temp at or below
+windy_min_mph  <- 15   # wind at or above
+mild_min_f     <- 50   # baseline: temp at or above
+calm_max_mph   <- 10   # baseline: wind below
+min_routes     <- 5    # per player, route and condition, for paired counts
+
+show_table <- function(df, ...) {
+  df <- df %>%
+    mutate(across(where(is.character),
+                  ~ iconv(.x, "UTF-8", "ASCII", sub = "")))
+  kable(df, ...)
+}
+```
+
+## 1. Competition files
+
+```{r load-data}
+read_bdb <- function(file) {
+  read.csv(file.path(data_dir, file), na.strings = c("", "NA", "null"))
+}
+
+players     <- read_bdb("players.csv")
+player_play <- read_bdb("player_play.csv")
+games       <- read_bdb("games.csv")
+
+# The data dictionary says REG and POST only; confirm it
+show_table(count(games, season, season_type))
+
+reg_games <- games %>% filter(season_type == "REG")
+```
+
+## 2. Weather from nflverse play-by-play
+
+The `weather` string is recorded once per game, so conditions that started or
+stopped mid-game can be missed.
+
+```{r load-pbp}
+pbp <- load_pbp(2023:2025)
+
+game_weather <- pbp %>%
+  select(old_game_id, weather, roof, temp, wind) %>%
+  group_by(old_game_id) %>%
+  summarise(across(c(weather, roof, temp, wind), ~ first(na.omit(.x))),
+            .groups = "drop") %>%
+  mutate(game_id = as.integer(old_game_id))
+
+# Some 2025 international games carry the home team's stadium ID and roof
+venue_fixes <- tibble::tribble(
+  ~game_id,    ~venue_id,    ~venue_roof,
+  2025090500,  "SAO00",      "outdoors",  # Sao Paulo
+  2025092800,  "DUBSTADIUM", "outdoors",  # Dublin, Croke Park
+  2025100500,  "LON02",      "outdoors",  # London, Tottenham
+  2025101200,  "LON02",      "outdoors",  # London, Tottenham
+  2025101900,  "LON00",      "outdoors",  # London, Wembley
+  2025110900,  "BERSTADIUM", "outdoors",  # Berlin, Olympiastadion
+  2025111600,  "MADSTADIUM", "closed"   # Madrid, Bernabeu: check roof status
+) %>%
+  mutate(game_id = as.integer(game_id))
+
+game_weather <- game_weather %>%
+  left_join(venue_fixes, by = "game_id") %>%
+  mutate(roof = coalesce(venue_roof, roof))
+
+# Every regular-season game should match. This should print zero rows.
+unmatched <- anti_join(reg_games, game_weather, by = "game_id")
+show_table(unmatched)
+```
+
+### 2.1 Parse the text
+
+```{r parse-weather}
+precip_words <- paste0(
+  "\\b(rain|raining|rainy|drizzle|showers?|snow|snowing|",
+  "flurries|sleet|wintry mix|thunderstorms?)\\b"
+)
+
+# Forecast wording is not observed precipitation
+forecast_phrases <- paste0(
+  "(chance|threat) of (more )?(rain|snow|showers?)|",
+  "(more )?(rain|snow|showers?) (is )?(possible|expected|likely)"
+)
+
+weather_flags <- game_weather %>%
+  filter(game_id %in% reg_games$game_id) %>%
+  mutate(
+    description = str_trim(str_remove(weather, "(Temp:).*$")),
+    # main format "Temp: 40 F ... Wind: NW 10 mph", plus a rare "T: 49, W: N 15"
+    temp_text = as.numeric(coalesce(
+      str_match(weather, "Temp:\\s*(-?\\d+)")[, 2],
+      str_match(weather, "\\bT:\\s*(-?\\d+)")[, 2])),
+    wind_text = as.numeric(coalesce(
+      str_match(weather, "Wind:\\D*?(\\d+)\\s*mph")[, 2],
+      str_match(weather, "\\bW:\\s*[A-Z]+\\s*(\\d+)")[, 2])),
+    indoor = roof %in% c("dome", "closed"),
+    desc_clean = str_remove_all(str_to_lower(description), forecast_phrases),
+    forecast_wording = str_detect(str_to_lower(description), forecast_phrases),
+    # blank, numeric-only or N/A descriptions tell us nothing about rain/snow
+    desc_known = !is.na(description) & str_detect(description, "[A-Za-z]") &
+      !str_detect(description, "^N/A"),
+    wet = case_when(
+      indoor ~ FALSE,
+      !desc_known ~ NA,
+      TRUE ~ str_detect(desc_clean, precip_words)
+    ),
+    freezing = if_else(indoor, FALSE, temp_text <= freezing_max_f),
+    windy    = if_else(indoor, FALSE, wind_text >= windy_min_mph)
+  )
+```
+
+### 2.2 Fill blank descriptions from Open-Meteo
+
+The pbp text stays the primary source. Open-Meteo (free for non-commercial use,
+CC BY 4.0) is used only for outdoor games where the text says nothing. It is a
+weather model on a grid, so check its agreement with pbp before trusting it.
+
+```{r om-inputs}
+# install.packages("jsonlite")
+library(jsonlite)
+use_open_meteo <- TRUE   # set FALSE to rerun without the filled games
+wet_min_mm     <- 0.5    # total precipitation over the game window to call it wet
+game_hours     <- 4      # hours after kickoff to include
+
+# Approximate coordinates, keyed by nflverse stadium_id (spot-check a few)
+stadium_coords <- tibble::tribble(
+  ~stadium_id, ~lat,    ~lon,
+  "ATL97",  33.755,  -84.401,
+  "BAL00",  39.278,  -76.623,
+  "BOS00",  42.091,  -71.264,
+  "BUF00",  42.774,  -78.787,
+  "CAR00",  35.226,  -80.853,
+  "CHI98",  41.862,  -87.617,
+  "CIN00",  39.095,  -84.516,
+  "CLE00",  41.506,  -81.699,
+  "DAL00",  32.747,  -97.093,
+  "DEN00",  39.744, -105.020,
+  "FRA00",  50.069,    8.645,
+  "GER00",  48.219,   11.625,
+  "GNB00",  44.501,  -88.062,
+  "HOU00",  29.685,  -95.411,
+  "IND00",  39.760,  -86.164,
+  "JAX00",  30.324,  -81.637,
+  "KAN00",  39.049,  -94.484,
+  "LON00",  51.556,   -0.280,
+  "LON02",  51.604,   -0.066,
+  "MIA00",  25.958,  -80.239,
+  "NAS00",  36.166,  -86.771,
+  "NYC01",  40.813,  -74.074,
+  "PHI00",  39.901,  -75.167,
+  "PHO00",  33.528, -112.263,
+  "PIT00",  40.447,  -80.016,
+  "SAO00", -23.545,  -46.474,
+  "SEA00",  47.595, -122.332,
+  "SFO01",  37.403, -121.970,
+  "TAM00",  27.976,  -82.503,
+  "WAS00",  38.908,  -76.864,
+  "DUBSTADIUM", 53.361,  -6.251,
+  "BERSTADIUM", 52.515,  13.239,
+  "MADSTADIUM", 40.453,  -3.688
+)
+
+kickoffs <- load_schedules(2023:2025) %>%
+  transmute(game_id = as.integer(old_game_id), stadium_id, stadium,
+            # nflverse kickoff times are US Eastern
+            kickoff = as.POSIXct(paste(gameday, gametime),
+                                 format = "%Y-%m-%d %H:%M",
+                                 tz = "America/New_York"))
+
+outdoor <- weather_flags %>%
+  filter(!indoor) %>%
+  select(game_id, wet_pbp = wet) %>%
+  left_join(kickoffs, by = "game_id") %>%
+  left_join(select(venue_fixes, game_id, venue_id), by = "game_id") %>%
+  mutate(stadium_id = coalesce(venue_id, stadium_id)) %>%
+  left_join(stadium_coords, by = "stadium_id")
+
+# Add coordinates for anything listed here, then re-knit
+outdoor %>%
+  filter(is.na(lat)) %>%
+  count(stadium_id, stadium) %>%
+  show_table(caption = "Stadiums missing coordinates")
+
+
+```
+
+```{r om-fetch}
+# Total precipitation (mm) from kickoff through game_hours, queried in UTC
+fetch_precip <- function(lat, lon, kickoff) {
+  if (is.na(lat) || is.na(kickoff)) return(NA_real_)
+  end <- kickoff + game_hours * 3600
+  url <- paste0(
+    "https://archive-api.open-meteo.com/v1/archive",
+    "?latitude=", lat, "&longitude=", lon,
+    "&start_date=", format(kickoff, "%Y-%m-%d", tz = "UTC"),
+    "&end_date=", format(end, "%Y-%m-%d", tz = "UTC"),
+    "&hourly=precipitation&timezone=GMT"
+  )
+  tryCatch({
+    h <- jsonlite::fromJSON(url)$hourly
+    stamp <- as.POSIXct(h$time, format = "%Y-%m-%dT%H:%M", tz = "UTC")
+    # each value is the total for the hour ENDING at its timestamp
+    in_game <- stamp > kickoff & stamp < end + 3600
+    sum(h$precipitation[in_game])
+  }, error = function(e) NA_real_)
+}
+
+# Results are cached so re-knitting does not call the API again
+cache_file <- file.path(data_dir, "open_meteo_cache.csv")
+cache <- if (file.exists(cache_file)) {
+  read.csv(cache_file)
+} else {
+  data.frame(game_id = integer(), precip_mm = numeric())
+}
+
+todo <- outdoor %>% filter(!game_id %in% cache$game_id, !is.na(lat))
+
+if (use_open_meteo && nrow(todo) > 0) {
+  todo$precip_mm <- vapply(seq_len(nrow(todo)), function(i) {
+    Sys.sleep(0.2)
+    fetch_precip(todo$lat[i], todo$lon[i], todo$kickoff[i])
+  }, numeric(1))
+  cache <- bind_rows(cache, todo %>%
+                       select(game_id, precip_mm) %>%
+                       filter(!is.na(precip_mm)))
+  write.csv(cache, cache_file, row.names = FALSE)
+}
+
+outdoor <- outdoor %>% left_join(cache, by = "game_id")
+```
+
+```{r om-validate}
+# Agreement with pbp on games where pbp has an answer.
+# Pick wet_min_mm from this table BEFORE looking at any movement results.
+known <- outdoor %>% filter(!is.na(wet_pbp), !is.na(precip_mm))
+
+bind_rows(lapply(c(0.1, 0.25, 0.5, 1, 2), function(mm) {
+  om <- known$precip_mm >= mm
+  data.frame(
+    threshold_mm = mm,
+    both_wet     = sum(om & known$wet_pbp),
+    om_only      = sum(om & !known$wet_pbp),
+    pbp_only     = sum(!om & known$wet_pbp),
+    both_dry     = sum(!om & !known$wet_pbp)
+  )
+})) %>%
+  show_table(caption = "Open-Meteo vs. pbp")
+
+# Games that could not be filled
+outdoor %>%
+  filter(is.na(wet_pbp), is.na(precip_mm)) %>%
+  select(game_id, stadium) %>%
+  show_table(caption = "Still unknown", longtable = TRUE)
+
+weather_flags <- weather_flags %>%
+  left_join(select(outdoor, game_id, precip_mm), by = "game_id") %>% 
+  mutate(wet_om = if (use_open_meteo) if_else(precip_mm < 0.1, FALSE, NA) else NA)
+
+ # manually going through NA wet flags 
+outdoor %>% filter(is.na(wet_pbp), precip_mm >= 0.1) %>%
+  select(game_id, stadium, precip_mm) %>% 
+  pull(game_id)
+
+```
+
+### 2.3 Hand corrections
+
+Read the tables in 2.4, then add any fixes here and re-knit. Hand fixes override
+both sources.
+
+```{r overrides}
+weather_flags <- weather_flags %>%
+  mutate(
+    temp_text = coalesce(temp_text, temp),
+    wind_text = coalesce(wind_text, wind),
+    # Dallas and Arizona in September: not freezing
+    freezing = coalesce(freezing, temp_text <= freezing_max_f,
+                        if_else(game_id %in% c(2023091710, 2023092410), FALSE, NA)),
+    windy = coalesce(windy, wind_text >= windy_min_mph)
+  )
+
+wet_overrides <- tibble::tribble(
+  ~game_id,   ~wet_manual,
+   2023092400, TRUE,
+   2025090706, TRUE,
+    2023091705, FALSE,
+  2023101504, TRUE,
+  2023112000, TRUE,
+  2023121710, TRUE,
+  2024090500, TRUE,   # pregame storm, wet field, not sure if we should leave in
+  2024091505, TRUE,
+  2024100604, TRUE,
+  2024102703, FALSE,
+  2024110400, TRUE,
+  2024111003, TRUE,
+  2024112802, FALSE,
+  2024120810, FALSE,
+  2024121503, FALSE,
+  2024122906, TRUE,
+  2025090703, TRUE,
+  2025092102, FALSE,
+  2025101301, TRUE,
+  2025101901, TRUE,   # pre-kickoff rain, wet field, not sure if we should leave in
+  2025102700, TRUE,
+  2025110910, FALSE,
+  2025120704, TRUE
+)
+wet_overrides <- mutate(wet_overrides,
+                        game_id = as.integer(game_id),
+                        wet_manual = as.logical(wet_manual))
+
+weather_flags <- weather_flags %>%
+  left_join(wet_overrides, by = "game_id") %>%
+  mutate(
+    wet_source = case_when(
+      !is.na(wet_manual) ~ "manual",
+      indoor ~ "indoor",
+      !is.na(wet) ~ "pbp",
+      !is.na(wet_om) ~ "open-meteo",
+      TRUE ~ "unknown"
+    ),
+    wet = coalesce(wet_manual, wet, wet_om),
+    # baseline: indoors, or outdoors and clearly dry, mild and calm
+    baseline = coalesce(
+      indoor | (!wet & temp_text >= mild_min_f & wind_text < calm_max_mph),
+      FALSE)
+  )
+```
+
+### 2.4 Quality checks
+
+```{r checks}
+show_table(count(weather_flags, wet_source, wet), caption = "Source of wet flag")
+
+# Descriptions flagged wet
+weather_flags %>%
+  filter(wet) %>%
+  count(description = str_trunc(description, 70), sort = TRUE) %>%
+  show_table(caption = "Flagged wet")
+
+# Forecast wording: check these by hand
+# 2023092407: rain
+# 2025090706: rain
+# 2025110906: no rain
+weather_flags %>%
+  filter(forecast_wording) %>%
+  transmute(game_id, wet, description = str_trunc(description, 70)) %>%
+  show_table(caption = "Forecast wording")
+
+# Outdoor games where something could not be determined
+weather_flags %>%
+  filter(!indoor, is.na(wet) | is.na(freezing) | is.na(windy)) %>%
+  transmute(game_id, weather = str_trunc(coalesce(weather, "(missing)"), 75)) %>%
+  show_table(caption = "Unknown conditions", longtable = TRUE)
+
+# should be Commanders at Broncos
+# not windy, rainy, or cold
+weather_flags %>% 
+  filter(old_game_id == "2023091710")
+
+# this should be classified as indoors
+weather_flags %>% 
+  filter(old_game_id == "2023092410")
+
+weather_flags <- weather_flags %>% 
+  mutate(indoor = ifelse(old_game_id == "2023092410", TRUE, indoor))
+
+# Parsed text vs. the separate nflverse temp/wind columns
+weather_flags %>%
+  filter(!indoor) %>%
+  summarise(
+    outdoor_games      = n(),
+    temp_disagree      = sum(temp_text != temp, na.rm = TRUE),
+    wind_disagree      = sum(wind_text != wind, na.rm = TRUE),
+    freezing_flag_flip = sum((temp_text <= freezing_max_f) !=
+                               (temp <= freezing_max_f), na.rm = TRUE),
+    windy_flag_flip    = sum((wind_text >= windy_min_mph) !=
+                               (wind >= windy_min_mph), na.rm = TRUE)
+  ) %>%
+  show_table()
+
+# good, no indoor games got flagged
+weather_flags %>% 
+  mutate(flags = as.integer(wet) + as.integer(freezing) + as.integer(windy)) %>% 
+  filter(flags >0 & (roof == "dome" | roof == "closed") )
+
+```
+
+## 3. WR/TE routes
+
+```{r routes}
+wr_te <- players %>%
+  filter(nfl_position %in% c("WR", "TE")) %>%
+  select(nfl_id, nfl_position)
+
+routes <- player_play %>%
+  filter(!is.na(route_ran),
+         is.na(play_nullified_by_penalty) | play_nullified_by_penalty != "Y") %>%
+  inner_join(wr_te, by = "nfl_id") %>%
+  inner_join(select(reg_games, game_id, season), by = "game_id") %>%
+  left_join(select(weather_flags, game_id, wet, freezing, windy, baseline),
+            by = "game_id")
+
+# One row per player-play expected: this should be 0
+sum(duplicated(routes[, c("game_id", "play_id", "nfl_id")]))
+
+show_table(count(routes, route_ran, sort = TRUE))
+
+# A game can have more than one flag, so a route can appear in several rows
+routes_long <- routes %>%
+  pivot_longer(c(baseline, wet, freezing, windy),
+               names_to = "condition", values_to = "flag") %>%
+  filter(flag %in% TRUE) %>%
+  mutate(condition = factor(condition,
+                            levels = c("baseline", "wet", "freezing", "windy")))
+```
+
+## 4. Gate check: is there enough data?
+
+```{r overall-counts}
+routes_long %>%
+  group_by(condition) %>%
+  summarise(games = n_distinct(game_id),
+            players = n_distinct(nfl_id),
+            routes = n(),
+            .groups = "drop") %>%
+  show_table(caption = "All routes by condition")
+
+# How much the bad-weather flags overlap (one row per game)
+routes %>%
+  distinct(game_id, wet, freezing, windy) %>%
+  count(wet, freezing, windy, name = "games") %>%
+  show_table(caption = "Flag combinations")
+```
+
+```{r route-counts}
+routes_long %>%
+  group_by(route_ran, condition) %>%
+  summarise(routes = n(),
+            players = n_distinct(nfl_id),
+            games = n_distinct(game_id),
+            with_separation = sum(!is.na(separation_at_pass_forward)),
+            .groups = "drop") %>%
+  show_table(caption = "Route by condition", longtable = TRUE)
+```
+
+### Players usable for within-player comparisons
+
+Players with at least `r min_routes` routes of a type in **both** the baseline
+and the bad-weather condition.
+
+```{r paired-counts}
+player_counts <- routes_long %>%
+  count(nfl_id, route_ran, condition)
+
+base_counts <- player_counts %>%
+  filter(condition == "baseline") %>%
+  select(nfl_id, route_ran, n_base = n)
+
+player_counts %>%
+  filter(condition != "baseline") %>%
+  inner_join(base_counts, by = c("nfl_id", "route_ran")) %>%
+  filter(n >= min_routes, n_base >= min_routes) %>%
+  count(route_ran, condition, name = "players") %>%
+  pivot_wider(names_from = condition, values_from = players,
+              values_fill = 0, names_expand = TRUE) %>%
+  select(-any_of("baseline")) %>%
+  show_table()
+```
+
+## 5. Tracking sanity check: plot plays before computing metrics
+
+```{r tracking-setup}
+# install.packages(c("data.table", "ggplot2"))
+set.seed(21)
+
+plays_per_cell <- 4     # per route family and condition
+secs_after_throw <- 1.5 # keep frames past the throw to see the break finish
+
+# consolidate routes with similar movement patterns
+sampled <- routes %>%
+  mutate(family = case_when(
+    route_ran == "GO" ~ "vertical",
+    route_ran == "HITCH" ~ "stop",
+    route_ran %in% c("IN", "OUT", "POST", "CORNER") ~ "break",
+   # route_ran %in% c("POST", "CORNER") ~ "angled_break"
+  )) %>%
+  filter(!is.na(family), baseline %in% TRUE | wet %in% TRUE) %>%
+  mutate(condition = if_else(wet %in% TRUE, "wet", "baseline")) %>%
+  group_by(family, condition) %>%
+  slice_sample(n = plays_per_cell) %>%
+  ungroup() %>%
+  left_join(select(players, nfl_id, display_name), by = "nfl_id") %>%
+  select(season, game_id, play_id, nfl_id, display_name, route_ran,
+         family, condition, play_direction)
+```
+
+```{r read-tracking}
+# The files are large, so read one season at a time and keep only sampled plays
+read_tracking <- function(yr) {
+  file <- file.path(data_dir, paste0("game_tracking_", yr, ".csv"))
+  data.table::fread(
+    file,
+    select = c("game_id", "play_id", "nfl_id", "time",
+               "x", "y", "s", "dir", "event"),
+    colClasses = list(character = "time"),
+    data.table = FALSE, showProgress = FALSE
+  ) %>%
+    semi_join(sampled, by = c("game_id", "play_id", "nfl_id"))
+}
+
+tracking <- bind_rows(lapply(sort(unique(sampled$season)), read_tracking))
+```
+
+```{r prep-tracking}
+play_keys <- c("game_id", "play_id", "nfl_id")
+
+prepped <- tracking %>%
+  inner_join(sampled, by = play_keys) %>%
+  mutate(
+    time = as.POSIXct(time, format = "%Y-%m-%dT%H:%M:%OS", tz = "UTC"),
+    # flip left-moving plays so every offense moves toward +x
+    x = if_else(play_direction == "left", 120 - x, x),
+    y = if_else(play_direction == "left", 53.33 - y, y)
+  ) %>%
+  arrange(game_id, play_id, nfl_id, time) %>%
+  group_by(across(all_of(play_keys))) %>%
+  mutate(
+    snap_time = first(time[event %in% "ball_snap"]),
+    t = as.numeric(difftime(time, snap_time, units = "secs")),
+    throw_t = first(t[event %in% "pass_forward"]),
+    end_t = coalesce(throw_t + secs_after_throw, 5),
+    x_snap = first(x[event %in% "ball_snap"]),
+    y_snap = first(y[event %in% "ball_snap"]),
+    depth = x - x_snap,
+    # positive = toward the sideline nearest the receiver at the snap
+    outside = (y - y_snap) * if_else(y_snap > 53.33 / 2, 1, -1)
+  ) %>%
+  ungroup()
+```
+
+```{r tracking-qc}
+# One row per sampled play: look for missing events and odd values
+qc <- prepped %>%
+  group_by(family, condition, route_ran, display_name, game_id, play_id) %>%
+  summarise(
+    has_snap = any(event %in% "ball_snap"),
+    throw_sec = round(first(throw_t), 1),
+    max_speed = round(max(s[t >= 0 & t <= end_t], na.rm = TRUE), 1),
+    biggest_gap = round(max(diff(t)), 2),
+    .groups = "drop"
+  )
+
+qc %>%
+  select(-game_id, -play_id) %>%
+  show_table(caption = "Sampled plays", longtable = TRUE)
+
+# Expected: every sampled play found, speeds under about 12 yd/s, gaps of 0.1 s
+c(sampled = nrow(sampled), found = nrow(qc))
+
+# Event names actually present
+show_table(count(tracking, event))
+```
+
+```{r play-plots, fig.width=7, fig.height=6, results='asis'}
+window <- prepped %>%
+  filter(t >= 0, t <= end_t) %>%
+  mutate(panel = paste0(route_ran, " | ", condition, "\n",
+                        display_name, " ", game_id, "-", play_id))
+
+for (fam in unique(window$family)) {
+  d <- filter(window, family == fam)
+  at_throw <- filter(d, event %in% "pass_forward")
+
+  cat("\n\n### ", gsub("_", " ", fam), "\n\n", sep = "")
+
+  # Route shape, coloured by speed; X marks the throw
+  print(
+    ggplot(d, aes(outside, depth, colour = s)) +
+      geom_point(size = 0.9) +
+      geom_point(data = at_throw, shape = 4, size = 3, colour = "black") +
+      facet_wrap(~ panel, ncol = 3) +
+      coord_equal() +
+      scale_colour_viridis_c() +
+      labs(x = "Yards toward sideline", y = "Yards downfield",
+           colour = "yd/s") +
+      theme_bw(base_size = 8)
+  )
+
+  # Speed over time; dashed line marks the throw
+  print(
+    ggplot(d, aes(t, s)) +
+      geom_line() +
+      geom_vline(data = distinct(d, panel, throw_t),
+                 aes(xintercept = throw_t), linetype = "dashed",
+                 na.rm = TRUE) +
+      facet_wrap(~ panel, ncol = 3) +
+      labs(x = "Seconds after snap", y = "Speed (yd/s)") +
+      theme_bw(base_size = 8)
+  )
+}
+```
+
+
+## 6. Movement metrics (checked on the sample plays first)
+
+
+```{r metric-settings}
+min_break_yards <- 3    # ignore release moves before this distance run
+break_frac      <- 0.5  # break = frames around the peak above this share of it
+break_latest_s  <- 4    # break peak must occur by this time after the snap
+top_latest_s    <- 3.5  # hitch top speed must occur by this time
+stop_search_s   <- 2.5  # look this long after top speed for the low point
+```
+
+```{r metric-functions}
+# 3-frame centred average; the two end frames keep their original value
+smooth3 <- function(v) {
+  out <- as.numeric(stats::filter(v, rep(1 / 3, 3), sides = 2))
+  ifelse(is.na(out), v, out)
+}
+
+# Add smoothed speed, distance run and lateral acceleration to one play
+add_kinematics <- function(d) {
+  d <- d[order(d$t), ]
+  # end the window early on a sack or a quarterback run
+  dead_t <- d$t[d$event %in% c("qb_sack", "run") & d$t > 0]
+  end <- min(c(d$end_t[1], dead_t), na.rm = TRUE)
+  d <- d[!is.na(d$t) & d$t >= 0 & d$t <= end, ]
+  if (nrow(d) < 10) return(NULL)
+
+  dt <- c(NA, diff(d$t))
+  turn <- c(NA, ((diff(d$dir) + 180) %% 360) - 180)  # handles 360 to 0
+  turn[is.na(turn)] <- 0
+
+  d$s_s <- smooth3(d$s)
+  d$dist <- cumsum(c(0, sqrt(diff(d$x)^2 + diff(d$y)^2)))
+  d$turn_deg <- turn
+  rate <- ifelse(is.na(dt), 0, turn / dt) * pi / 180  # radians per second
+  d$lat_acc <- d$s_s * abs(smooth3(rate))             # yd/s^2
+  d$accel <- c(0, diff(d$s_s)) / ifelse(is.na(dt), 0.1, dt)  # signed
+  d$mark <- FALSE
+  d
+}
+
+play_metrics <- function(d) {
+  d <- add_kinematics(d)
+  if (is.null(d)) return(NULL)
+  fam <- d$family[1]
+  throw <- d$throw_t[1]
+
+  m <- data.frame(
+    game_id = d$game_id[1], play_id = d$play_id[1], nfl_id = d$nfl_id[1],
+    family = fam, route_ran = d$route_ran[1], throw_t = throw,
+    time_10yd = NA_real_, speed_2s = NA_real_,
+    peak_decel = NA_real_, time_to_low = NA_real_, stop_complete = NA,
+    peak_lat_acc = NA_real_, speed_retention = NA_real_,
+    turn_degrees = NA_real_, key_t = NA_real_, key_before_throw = NA
+  )
+
+  if (fam == "vertical") {
+    if (max(d$dist) >= 10) {
+      m$time_10yd <- approx(d$dist, d$t, xout = 10, ties = "ordered")$y
+      d$mark <- d$dist <= 10
+      m$key_t <- m$time_10yd
+    }
+    if (max(d$t) >= 2) m$speed_2s <- d$s_s[which.min(abs(d$t - 2))]
+
+  } else if (fam == "stop") {
+    early <- which(d$t <= top_latest_s)
+    top <- early[which.max(d$s_s[early])]
+    after <- which(d$t > d$t[top] & d$t <= d$t[top] + stop_search_s)
+    if (length(after) > 0) {
+      low <- after[which.min(d$s_s[after])]
+      d$mark[top:low] <- TRUE
+      m$peak_decel <- max(-d$accel[top:low])
+      m$time_to_low <- d$t[low] - d$t[top]
+      # FALSE means speed was still falling when the window ended
+      m$stop_complete <- low < nrow(d)
+      m$key_t <- d$t[low]
+    }
+
+  } else if (grepl("break", fam)) {
+    ok <- which(d$dist >= min_break_yards & d$t <= break_latest_s)
+    if (length(ok) > 0) {
+      peak <- ok[which.max(d$lat_acc[ok])]
+      above <- d$lat_acc >= break_frac * d$lat_acc[peak]
+      start <- peak
+      while (start > 1 && above[start - 1]) start <- start - 1
+      stop <- peak
+      while (stop < nrow(d) && above[stop + 1]) stop <- stop + 1
+      d$mark[start:stop] <- TRUE
+      entry <- mean(d$s_s[max(1, start - 3):max(1, start - 1)])
+      m$peak_lat_acc <- d$lat_acc[peak]
+      m$speed_retention <- min(d$s_s[start:stop]) / entry
+      m$turn_degrees <- abs(sum(d$turn_deg[start:stop]))
+      m$key_t <- d$t[peak]
+    }
+  }
+
+  # NA throw means no pass, so the movement was not reacting to one
+  m$key_before_throw <- is.na(throw) | m$key_t <= throw
+  list(metrics = m, frames = d)
+}
+
+compute_metrics <- function(data) {
+  plays <- split(data, list(data$game_id, data$play_id, data$nfl_id),
+                 drop = TRUE)
+  res <- Filter(Negate(is.null), lapply(plays, play_metrics))
+  list(
+    metrics = bind_rows(lapply(res, `[[`, "metrics")),
+    frames  = bind_rows(lapply(res, `[[`, "frames"))
+  )
+}
+```
+
+```{r sample-metrics}
+sample_out <- compute_metrics(prepped)
+
+in_motion <- routes %>%
+  transmute(game_id, play_id, nfl_id,
+            in_motion = toupper(as.character(in_motion_at_ball_snap)) == "TRUE")
+
+sample_metrics <- sample_out$metrics %>%
+  left_join(in_motion, by = c("game_id", "play_id", "nfl_id"))
+
+sample_metrics %>%
+  filter(family == "vertical") %>%
+  transmute(game_id, play_id, throw_t, in_motion,
+            time_10yd = round(time_10yd, 2), speed_2s = round(speed_2s, 1)) %>%
+  show_table(caption = "Vertical")
+
+sample_metrics %>%
+  filter(family == "stop") %>%
+  transmute(game_id, play_id, throw_t, peak_decel = round(peak_decel, 1),
+            time_to_low = round(time_to_low, 1), stop_complete) %>%
+  show_table(caption = "Stop")
+
+sample_metrics %>%
+  filter(grepl("break", family)) %>%
+  transmute(game_id, play_id, route_ran, throw_t,
+            break_t = round(key_t, 1), lat_acc = round(peak_lat_acc, 1),
+            retention = round(speed_retention, 2),
+            degrees = round(turn_degrees), before_throw = key_before_throw) %>%
+  show_table(caption = "Breaks", longtable = TRUE)
+```
+
+Red frames show what each metric was measured over: the first 10 yards (GO),
+top speed to low point (HITCH), or the detected break.
+
+```{r marked-plots, fig.width=8, fig.height=7, results='asis'}
+marked <- sample_out$frames %>%
+  mutate(panel = paste0(route_ran, " | ", condition, "\n",
+                        display_name, " ", game_id, "-", play_id))
+
+for (fam in unique(marked$family)) {
+  d <- filter(marked, family == fam)
+  cat("\n\n### ", gsub("_", " ", fam), "\n\n", sep = "")
+
+  print(
+    ggplot(d, aes(outside, depth, colour = mark)) +
+      geom_point(size = 0.8) +
+      facet_wrap(~ panel, ncol = 4) +
+      coord_equal() +
+      scale_colour_manual(values = c("FALSE" = "grey60", "TRUE" = "red")) +
+      theme_bw(base_size = 7)
+  )
+
+  print(
+    ggplot(d, aes(t, s_s)) +
+      geom_line(colour = "grey60") +
+      geom_point(data = filter(d, mark), colour = "red", size = 0.7) +
+      geom_vline(data = distinct(d, panel, throw_t),
+                 aes(xintercept = throw_t), linetype = "dashed",
+                 na.rm = TRUE) +
+      facet_wrap(~ panel, ncol = 4) +
+      labs(x = "Seconds after snap", y = "Speed (yd/s)") +
+      theme_bw(base_size = 7)
+  )
+}
+```
+
