@@ -5,6 +5,7 @@
 .RDataTmp
 .Ruserdata
 .Rproj.user/
+.DS_Store
 
 # Large data files or competition folder
 *.csv
