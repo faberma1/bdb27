@@ -638,6 +638,7 @@ stop_search_s   <- 2.5  # look this long after top speed for the low point
 ```
 
 ```{r metric-functions}
+library(data.table)
 # 3-frame centred average; the two end frames keep their original value
 smooth3 <- function(v) {
   out <- as.numeric(stats::filter(v, rep(1 / 3, 3), sides = 2))
@@ -804,3 +805,439 @@ for (fam in unique(marked$family)) {
 }
 ```
 
+## 7. All routes and mixed-effects tests
+
+
+```{r model-settings}
+#install.packages("lmerTest")
+library(lme4)
+library(lmerTest)
+rerun_metrics  <- TRUE  # set TRUE after changing any metric code
+drop_motion    <- TRUE   # exclude players in motion at the snap
+max_snap_speed <- 2      # yd/s; backup check for motion the flag misses
+min_break_speed <- 2.5   # direction is noisy when a player is nearly stopped
+```
+
+```{r model-routes}
+# changing families a bit
+# i dont like combining posts/corners w ins and outs
+# crosses have largest sample
+model_routes <- routes %>%
+  mutate(
+    family = case_when(
+      route_ran == "GO" ~ "go",
+      route_ran == "CROSS" ~ "cross",
+      route_ran == "HITCH" ~ "hitch",
+      route_ran %in% c("IN", "OUT") ~ "in_out",
+      route_ran %in% c("POST", "CORNER") ~ "post_corner"
+    ),
+    in_motion = toupper(as.character(in_motion_at_ball_snap)) %in% "TRUE"
+  ) %>%
+  filter(!is.na(family),
+         baseline | wet %in% TRUE | freezing %in% TRUE | windy %in% TRUE)
+```
+
+```{r all-metrics}
+metric_one <- function(d) {
+  snap_speed <- d$s[d$event %in% "ball_snap"][1]
+  d <- add_kinematics(d)
+  if (is.null(d)) return(NULL)
+  fam <- d$family[1]
+  throw <- d$throw_t[1]
+  value <- value2 <- key_t <- NA_real_
+
+  if (fam %in% c("go", "cross")) {
+    # value = time to run 10 yards, value2 = speed at 2 s
+    if (max(d$dist) >= 10) {
+      value <- approx(d$dist, d$t, xout = 10, ties = "ordered")$y
+      key_t <- value
+    }
+    if (max(d$t) >= 2) value2 <- d$s_s[which.min(abs(d$t - 2))]
+
+  } else if (fam == "hitch") {
+    # value = peak deceleration, value2 = seconds from top speed to low point
+    early <- which(d$t <= top_latest_s)
+    top <- early[which.max(d$s_s[early])]
+    after <- which(d$t > d$t[top] & d$t <= d$t[top] + stop_search_s)
+    if (length(after) > 0) {
+      low <- after[which.min(d$s_s[after])]
+      if (low < nrow(d)) {  # skip stops cut off by the end of the window
+        i <- top:low
+        value <- max(-d$accel[i])
+        value2 <- d$t[low] - d$t[top]
+        key_t <- d$t[i][which.max(-d$accel[i])]
+      }
+    }
+
+  } else {
+    # value = peak lateral acceleration, value2 = speed retention
+    ok <- which(d$dist >= min_break_yards & d$t <= break_latest_s &
+                  d$s_s >= min_break_speed)
+    if (length(ok) > 0) {
+      peak <- ok[which.max(d$lat_acc[ok])]
+      above <- d$lat_acc >= break_frac * d$lat_acc[peak] &
+        d$s_s >= min_break_speed
+      a <- b <- peak
+      while (a > 1 && above[a - 1]) a <- a - 1
+      while (b < nrow(d) && above[b + 1]) b <- b + 1
+      entry <- mean(d$s_s[max(1, a - 3):max(1, a - 1)])
+      value <- d$lat_acc[peak]
+      value2 <- min(d$s_s[a:b]) / entry
+      key_t <- d$t[peak]
+    }
+  }
+  
+  # yards downfield at the measured moment
+  depth <- if (is.na(key_t)) NA_real_ else
+  d$x[which.min(abs(d$t - key_t))] - d$x[1]
+
+  data.frame(game_id = d$game_id[1], play_id = d$play_id[1],
+             nfl_id = d$nfl_id[1], value = value, value2 = value2,
+             key_t = key_t, depth = depth,
+             throw_t = throw, snap_speed = snap_speed,
+             pre_throw = is.na(throw) | key_t <= throw)
+}
+
+keys <- c("game_id", "play_id", "nfl_id")
+
+season_metrics <- function(yr) {
+  meta <- model_routes %>%
+    filter(season == yr) %>%
+    select(all_of(keys), family, play_direction)
+
+  frames <- data.table::fread(
+    file.path(data_dir, paste0("game_tracking_", yr, ".csv")),
+    select = c(keys, "time", "x", "y", "s", "dir", "event"),
+    colClasses = list(character = "time"),
+    data.table = FALSE, showProgress = FALSE
+  ) %>%
+    inner_join(meta, by = keys) %>%
+    mutate(
+      time = as.POSIXct(time, format = "%Y-%m-%dT%H:%M:%OS", tz = "UTC"),
+      x = if_else(play_direction == "left", 120 - x, x),
+      y = if_else(play_direction == "left", 53.33 - y, y)
+    ) %>%
+    arrange(game_id, play_id, nfl_id, time) %>%
+    group_by(game_id, play_id, nfl_id) %>%
+    mutate(
+      t = as.numeric(difftime(time, time[event %in% "ball_snap"][1],
+                              units = "secs")),
+      throw_t = t[event %in% "pass_forward"][1],
+      end_t = coalesce(throw_t + 1.5, 5)
+    ) %>%
+    ungroup() %>%
+    as.data.frame()
+
+  plays <- split(frames, paste(frames$game_id, frames$play_id, frames$nfl_id))
+  bind_rows(lapply(plays, metric_one))
+}
+
+metric_file <- file.path(data_dir, "route_metrics.csv")
+if (rerun_metrics || !file.exists(metric_file)) {
+  all_metrics <- bind_rows(lapply(sort(unique(model_routes$season)),
+                                  season_metrics))
+  write.csv(all_metrics, metric_file, row.names = FALSE)
+} else {
+  all_metrics <- read.csv(metric_file)
+}
+```
+
+```{r model-data}
+
+surface <- load_schedules(2023:2025) %>%
+  transmute(game_id = as.integer(old_game_id),
+            surface = case_when(
+              str_detect(surface, "grass") ~ "grass",
+              !is.na(surface) & surface != "" ~ "turf",
+              TRUE ~ "unknown"))
+
+model_data <- model_routes %>%
+  inner_join(all_metrics, by = keys) %>%
+  left_join(surface, by = "game_id") %>%
+  mutate(
+    across(c(wet, freezing, windy), ~ as.integer(.x %in% TRUE)),
+    coverage = coalesce(team_coverage_man_zone, "unknown"),
+    cushion_missing = as.integer(is.na(cushion)),
+    cushion = coalesce(cushion, median(cushion, na.rm = TRUE)),
+    moving = in_motion | coalesce(snap_speed > max_snap_speed, FALSE)
+  )
+
+# How often motion happens in each kind of game
+model_data %>%
+  group_by(family) %>%
+  summarise(motion_baseline = round(mean(moving[baseline]), 3),
+            motion_wet = round(mean(moving[wet == 1]), 3),
+            motion_freezing = round(mean(moving[freezing == 1]), 3),
+            motion_windy = round(mean(moving[windy == 1]), 3),
+            .groups = "drop") %>%
+  show_table(caption = "Share in motion")
+
+if (drop_motion) model_data <- filter(model_data, !moving)
+
+```
+
+```{r fit-models}
+fit_family <- function(fam, sample_name) {
+  d <- model_data %>% filter(family == fam, !is.na(value))
+  if (sample_name == "pre_throw") d <- filter(d, pre_throw %in% TRUE)
+
+  terms <- c("wet", "freezing", "windy", "cushion", "cushion_missing")
+  for (v in c("route_ran", "coverage", "surface")) {
+    if (n_distinct(d[[v]]) > 1) terms <- c(terms, v)
+  }
+  # the depth at where the route is broken might be impactful
+  if (fam %in% c("hitch", "in_out", "post_corner")) terms <- c(terms, "depth")
+  form <- reformulate(c(terms, "(1 | nfl_id)", "(1 | game_id)"), "value")
+  fit <- lmerTest::lmer(form, data = d)
+
+  co <- as.data.frame(coef(summary(fit)))
+  out <- co[c("wet", "freezing", "windy"), ]
+  data.frame(
+    family = fam, sample = sample_name, condition = rownames(out),
+    routes = sapply(rownames(out), function(v) sum(d[[v]] == 1)),
+    games = sapply(rownames(out), function(v) n_distinct(d$game_id[d[[v]] == 1])),
+    baseline_mean = mean(d$value[d$baseline]),
+    estimate = out$Estimate,
+    low = out$Estimate - 1.96 * out$`Std. Error`,
+    high = out$Estimate + 1.96 * out$`Std. Error`,
+    effect_sd = out$Estimate / sd(d$value),
+    low_sd = (out$Estimate - 1.96 * out$`Std. Error`) / sd(d$value),
+    high_sd = (out$Estimate + 1.96 * out$`Std. Error`) / sd(d$value),
+    p = out$`Pr(>|t|)`,
+    row.names = NULL
+  )
+}
+
+families <- c("go", "cross", "hitch", "in_out", "post_corner")
+
+results <- bind_rows(lapply(c("all", "pre_throw"), function(smp) {
+  bind_rows(lapply(families, fit_family, sample_name = smp)) %>%
+    mutate(q = p.adjust(p, method = "BH"))  # 15 tests per sample
+}))
+
+results %>%
+  mutate(across(c(baseline_mean, estimate, low, high, effect_sd),
+                ~ round(.x, 3)),
+         p = signif(p, 2), q = signif(q, 2)) %>%
+  show_table(caption = "Weather effects by route family", longtable = TRUE)
+```
+
+For `go` and `cross` the outcome is seconds to 10 yards, so a **positive**
+estimate means slower. For `hitch` (deceleration) and the two break families
+(lateral acceleration), a **negative** estimate means a weaker brake or cut.
+
+```{r effect-plot, fig.width=7, fig.height=5}
+ggplot(results, aes(effect_sd, condition, colour = sample)) +
+  geom_vline(xintercept = 0, linetype = "dashed") +
+  geom_pointrange(aes(xmin = low_sd, xmax = high_sd),
+                  position = position_dodge(width = 0.5)) +
+  facet_wrap(~ family) +
+  labs(x = "Effect (standard deviations of the metric)", y = NULL) +
+  theme_bw()
+```
+
+```{r}
+slope_test <- function(fam, cond) {
+  d <- model_data %>% filter(family == fam, !is.na(value))
+  terms <- c("wet", "freezing", "windy", "cushion", "cushion_missing")
+  for (v in c("route_ran", "coverage", "surface")) {
+    if (n_distinct(d[[v]]) > 1) terms <- c(terms, v)
+  }
+  if (fam %in% c("hitch", "in_out", "post_corner")) terms <- c(terms, "depth")
+
+  base <- c(terms, "(1 | nfl_id)", "(1 | game_id)")
+  m0 <- lmerTest::lmer(reformulate(base, "value"), data = d)
+  m1 <- lmerTest::lmer(
+    reformulate(c(base, paste0("(0 + ", cond, " | nfl_id)")), "value"),
+    data = d)
+
+  vc <- as.data.frame(lme4::VarCorr(m1))
+  lr <- max(0, as.numeric(2 * (logLik(m1) - logLik(m0))))
+  data.frame(family = fam, condition = cond,
+             player_sd = vc$sdcor[vc$var1 %in% cond][1] / sd(d$value),
+             p = 0.5 * pchisq(lr, df = 1, lower.tail = FALSE))
+}
+
+grid <- expand.grid(family = families,
+                    condition = c("wet", "freezing", "windy"),
+                    stringsAsFactors = FALSE)
+
+bind_rows(Map(slope_test, grid$family, grid$condition)) %>%
+  mutate(q = p.adjust(p, method = "BH"),
+         across(c(player_sd, p, q), ~ signif(.x, 2))) %>%
+  show_table(caption = "Do players differ in their weather response?")
+```
+
+
+## 8. First 10 yards and robustness checks
+ Outcome: seconds to run the first 10 yards on GO, CROSS,
+POST and CORNER. GO is the original finding; the other three routes show whether
+it repeats.
+
+```{r stem-metrics}
+set.seed(21)
+n_perm  <- 50   # use 1000 for the writeup
+n_split <- 50
+
+stem_routes <- model_routes %>%
+  filter(route_ran %in% c("GO", "CROSS", "POST", "CORNER")) %>%
+  mutate(family = "go")   # "go" tells metric_one to time the first 10 yards
+
+# season_metrics() reads model_routes, so swap it in briefly
+keep_routes  <- model_routes
+model_routes <- stem_routes
+stem_metrics <- bind_rows(lapply(sort(unique(model_routes$season)),
+                                 season_metrics))
+model_routes <- keep_routes
+
+stem_data <- stem_routes %>%
+  inner_join(stem_metrics, by = keys) %>%
+  left_join(surface, by = "game_id") %>%
+  mutate(
+    across(c(wet, freezing, windy), ~ as.integer(.x %in% TRUE)),
+    coverage = coalesce(team_coverage_man_zone, "unknown"),
+    cushion_missing = as.integer(is.na(cushion)),
+    cushion = coalesce(cushion, median(cushion, na.rm = TRUE)),
+    moving = in_motion | coalesce(snap_speed > max_snap_speed, FALSE)
+  ) %>%
+  filter(!moving, !is.na(value)) %>%
+  group_by(route_ran) %>%
+  mutate(slow = value > quantile(value, 0.95)) %>%
+  ungroup()
+
+samples <- list(
+  go     = filter(stem_data, route_ran == "GO"),
+  others = filter(stem_data, route_ran != "GO"),
+  pooled = stem_data
+)
+conditions <- c("wet", "freezing", "windy")
+```
+
+```{r spread-function}
+controls <- function(d) {
+  terms <- c("cushion", "cushion_missing")
+  for (v in c("route_ran", "coverage", "surface")) {
+    if (n_distinct(d[[v]]) > 1) terms <- c(terms, v)
+  }
+  terms
+}
+
+# Average effect of one condition, and how much players differ around it
+fit_spread <- function(d, cond) {
+  base <- c("wet", "freezing", "windy", controls(d),
+            "(1 | nfl_id)", "(1 | game_id)")
+  m0 <- lme4::lmer(reformulate(base, "value"), data = d)
+  m1 <- lme4::lmer(
+    reformulate(c(base, paste0("(0 + ", cond, " | nfl_id)")), "value"),
+    data = d)
+  vc <- as.data.frame(lme4::VarCorr(m1))
+  lr <- max(0, as.numeric(2 * (logLik(m1) - logLik(m0))))
+  data.frame(avg_effect_sec = unname(lme4::fixef(m1)[cond]),
+             player_sd_sec = vc$sdcor[vc$var1 %in% cond][1],
+             lr = lr,
+             p = 0.5 * pchisq(lr, df = 1, lower.tail = FALSE))
+}
+```
+
+### 8.1 Main result, before-the-throw plays, and slow times removed
+
+```{r variants}
+variants <- list(
+  all        = function(d) d,
+  pre_throw  = function(d) filter(d, pre_throw %in% TRUE),
+  trim_slow  = function(d) filter(d, !slow)
+)
+
+checks <- expand.grid(sample = names(samples), condition = conditions,
+                      variant = names(variants), stringsAsFactors = FALSE)
+
+checks <- bind_rows(lapply(seq_len(nrow(checks)), function(i) {
+  k <- checks[i, ]
+  d <- variants[[k$variant]](samples[[k$sample]])
+  cbind(k, routes = sum(d[[k$condition]]), fit_spread(d, k$condition))
+})) %>%
+  group_by(variant) %>%
+  mutate(q = p.adjust(p, method = "BH")) %>%
+  ungroup()
+
+checks %>%
+  select(-lr) %>%
+  mutate(across(c(avg_effect_sec, player_sd_sec), ~ round(.x, 3)),
+         across(c(p, q), ~ signif(.x, 2))) %>%
+  show_table(caption = "First 10 yards", longtable = TRUE)
+```
+
+### 8.2 Shuffle weather labels across games
+
+How often do randomly chosen "bad weather" games give a spread this large?
+
+```{r shuffle}
+shuffle_test <- function(d, cond) {
+  observed <- fit_spread(d, cond)$lr
+  game_flags <- distinct(d, game_id, flag = .data[[cond]])
+  fake <- replicate(n_perm, {
+    shuffled <- setNames(sample(game_flags$flag), game_flags$game_id)
+    d[[cond]] <- unname(shuffled[as.character(d$game_id)])
+    fit_spread(d, cond)$lr
+  })
+  (1 + sum(fake >= observed)) / (n_perm + 1)
+}
+
+shuffled <- expand.grid(sample = c("go", "pooled"), condition = conditions,
+                        stringsAsFactors = FALSE)
+shuffled$p_shuffle <- mapply(
+  function(s, cond) shuffle_test(samples[[s]], cond),
+  shuffled$sample, shuffled$condition)
+
+show_table(shuffled, caption = "Shuffle test")
+```
+
+### 8.3 Is it the player, or just noise?
+
+Split each condition's games into two halves. If some players really do slow
+down more, those players should show it in **both** halves, so the correlation
+between halves should be above zero. Extra noise in bad weather would not do that.
+
+```{r split-half}
+split_half <- function(d, cond, min_n = 3) {
+  # remove route, coverage, surface and cushion differences first
+  d$res <- resid(lm(reformulate(controls(d), "value"), data = d))
+  d <- d[d[[cond]] == 1 | d$baseline, ]
+  d$bad <- d[[cond]] == 1
+  games <- distinct(d, game_id, bad)
+
+  runs <- replicate(n_split, {
+    halves <- games %>%
+      group_by(bad) %>%
+      mutate(half = factor(sample(rep(c("a", "b"), length.out = n())),
+                           levels = c("a", "b"))) %>%
+      ungroup()
+    player <- d %>%
+      inner_join(halves, by = c("game_id", "bad")) %>%
+      group_by(nfl_id, half) %>%
+      filter(sum(bad) >= min_n, sum(!bad) >= min_n) %>%
+      summarise(diff = mean(res[bad]) - mean(res[!bad]), .groups = "drop") %>%
+      pivot_wider(names_from = half, values_from = diff,
+                  names_expand = TRUE) %>%
+      filter(!is.na(a), !is.na(b))
+    if (nrow(player) < 5) c(NA, nrow(player)) else
+      c(cor(player$a, player$b), nrow(player))
+  })
+
+  data.frame(r_median = median(runs[1, ], na.rm = TRUE),
+             r_low = unname(quantile(runs[1, ], 0.05, na.rm = TRUE)),
+             r_high = unname(quantile(runs[1, ], 0.95, na.rm = TRUE)),
+             players = median(runs[2, ]))
+}
+
+reliability <- expand.grid(sample = names(samples), condition = conditions,
+                           stringsAsFactors = FALSE)
+reliability <- bind_rows(lapply(seq_len(nrow(reliability)), function(i) {
+  k <- reliability[i, ]
+  cbind(k, split_half(samples[[k$sample]], k$condition))
+}))
+
+reliability %>%
+  mutate(across(starts_with("r_"), ~ round(.x, 2))) %>%
+  show_table(caption = "Split-half reliability of player weather effects")
+```
