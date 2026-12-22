@@ -278,44 +278,68 @@ attempt_metrics %>%
   show_table(caption = "Typical attempt, by drill (medians)", longtable = TRUE)
 ```
 
-## 6. Can the tracking be trusted? The 40-yard dash and 10-yard split
+## 6. Can the tracking be trusted?
 
-Each player's fastest tracked 40-yard dash against his official time. The clock
-here starts when speed first reaches `start_speed`, so tracking times are expected
-to run a little under the official ones; what matters is that the two agree
-closely and the gap does not change by year.
+The tracked clock starts when speed first reaches `start_speed`, which can be a
+step or two early, so times measured **from the start** (the 10-yard split, the
+40-yard time) are noisy by about a tenth of a second. A 1.6-second split cannot
+survive that. Times **between two distances** do not depend on when the clock
+started, and the official times can be turned into the same kind of quantity:
+the official 40 time minus the official 10-yard split is the time from the 10-yard
+line to the 40-yard line, with the same start error removed from both.
 
 ```{r forty-check}
 fastest <- attempt_metrics %>%
-  filter(drill_type == "FORTY_YARD_DASH") %>%
+  filter(drill_type == "FORTY_YARD_DASH", !is.na(t_10_to_30)) %>%
   group_by(nfl_id) %>%
-  slice_min(t_40, n = 1, with_ties = FALSE) %>%
+  slice_min(t_10_to_30, n = 1, with_ties = FALSE) %>%
   ungroup() %>%
-  select(nfl_id, draft_year, t_10, t_40, max_speed) %>%
-  left_join(select(official, nfl_id, forty, ten_yd_split), by = "nfl_id")
+  select(nfl_id, draft_year, t_10, t_40, t_10_to_30, speed_at_30, max_speed) %>%
+  left_join(select(official, nfl_id, forty, ten_yd_split), by = "nfl_id") %>%
+  mutate(
+    official_interval   = forty - ten_yd_split,        # 10 to 40 yards
+    official_speed_10_40 = 30 / official_interval,     # average speed over it
+    tracked_speed_10_30  = 20 / t_10_to_30             # average speed 10 to 30
+  )
 
-agreement <- function(track, official_time) {
-  ok <- !is.na(track) & !is.na(official_time)
-  tibble(players = sum(ok),
-         correlation = round(cor(track[ok], official_time[ok]), 2),
-         mean_gap = round(mean(track[ok] - official_time[ok]), 3),
-         sd_gap = round(sd(track[ok] - official_time[ok]), 3))
+agreement <- function(label, track, official_value) {
+  ok <- !is.na(track) & !is.na(official_value)
+  tibble(measure = label, players = sum(ok),
+         correlation = round(cor(track[ok], official_value[ok]), 2),
+         mean_gap = round(mean(track[ok] - official_value[ok]), 3),
+         sd_gap = round(sd(track[ok] - official_value[ok]), 3))
 }
 
 bind_rows(
-  agreement(fastest$t_40, fastest$forty) %>% mutate(measure = "40-yard time"),
-  agreement(fastest$t_10, fastest$ten_yd_split) %>% mutate(measure = "10-yard split")
-) %>% select(measure, everything()) %>%
-  show_table(caption = "Tracking vs. official times")
+  agreement("40-yard time (clock start matters)", fastest$t_40, fastest$forty),
+  agreement("10-yard split (clock start matters)", fastest$t_10, fastest$ten_yd_split)
+) %>% show_table(caption = "Start-based times, tracking vs. official (expected to agree poorly)")
+
+bind_rows(
+  agreement("time 10 to 30 yd vs. official 10 to 40 yd",
+            fastest$t_10_to_30, fastest$official_interval),
+  agreement("average speed 10-30 vs. official average speed 10-40",
+            fastest$tracked_speed_10_30, fastest$official_speed_10_40),
+  agreement("speed at 30 yd vs. official average speed 10-40",
+            fastest$speed_at_30, fastest$official_speed_10_40),
+  agreement("top speed vs. official average speed 10-40",
+            fastest$max_speed, fastest$official_speed_10_40)
+) %>% select(measure, players, correlation) %>%
+  show_table(caption = "Start-free tracking measures vs. official (correlation is what matters)")
 
 fastest %>%
+  filter(!is.na(official_speed_10_40), !is.na(tracked_speed_10_30)) %>%
   group_by(draft_year) %>%
   summarise(players = n(),
-            mean_gap_40 = round(mean(t_40 - forty, na.rm = TRUE), 3),
-            mean_gap_10 = round(mean(t_10 - ten_yd_split, na.rm = TRUE), 3),
+            correlation = round(cor(tracked_speed_10_30, official_speed_10_40), 2),
+            tracked_over_official = round(mean(tracked_speed_10_30 / official_speed_10_40), 3),
             median_top_speed = round(median(max_speed), 2), .groups = "drop") %>%
-  show_table(caption = "Gap by draft year (a jump suggests a calibration change)")
+  show_table(caption = "By draft year: a change in the ratio would be a calibration shift")
 ```
+
+A high correlation on the start-free rows and a steady ratio across draft years
+mean the tracked speeds and interval times can be used. The start-based rows are
+shown only to document why they are not used.
 
 ## 7. Does a player repeat himself from one attempt to the next?
 
