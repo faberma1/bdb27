@@ -1241,3 +1241,336 @@ reliability %>%
   mutate(across(starts_with("r_"), ~ round(.x, 2))) %>%
   show_table(caption = "Split-half reliability of player weather effects")
 ```
+
+
+## 9. Turf vs. grass
+
+Same metrics as section 7, but on **all** regular-season
+WR/TE routes (not only the clear-weather and bad-weather games). Surface belongs to the stadium and no stadium changed surface in 2023-25, so every model includes a stadium random effect and the
+real sample size is the number of stadiums.
+
+```{r surface-data}
+set.seed(21)
+rerun_surface_metrics <- FALSE
+n_perm_surface  <- 50
+n_split_surface <- 50
+
+surface_games <- load_schedules(2023:2025) %>%
+  transmute(game_id = as.integer(old_game_id), stadium_id,
+            surface_raw = surface) %>%
+  left_join(select(venue_fixes, game_id, venue_id), by = "game_id") %>%
+  mutate(
+    stadium_id = coalesce(venue_id, stadium_id),
+    turf = case_when(
+      str_detect(surface_raw, "grass") ~ 0L,
+      !is.na(surface_raw) & surface_raw != "" ~ 1L,
+      TRUE ~ NA_integer_)
+  ) %>%
+  select(game_id, stadium_id, turf)
+
+surface_games <- surface_games %>% 
+  # manual check, germany and sao paulo stadium are grass
+  mutate(turf = ifelse(stadium_id == "GER00", 0, turf),
+         turf = ifelse(stadium_id == "SAO00", 0, turf)) %>% 
+  group_by(stadium_id) %>%
+  mutate(
+    turf = if_else(
+      is.na(turf) & n_distinct(turf, na.rm = TRUE) == 1,
+      first(na.omit(turf)),
+      turf
+    )
+  ) %>%
+  ungroup()
+
+surface_routes <- routes %>%
+  select(-any_of(c("wet", "freezing", "windy", "baseline"))) %>%
+  mutate(
+    family = case_when(
+      route_ran == "GO" ~ "go",
+      route_ran == "CROSS" ~ "cross",
+      route_ran == "HITCH" ~ "hitch",
+      route_ran %in% c("IN", "OUT") ~ "in_out",
+      route_ran %in% c("POST", "CORNER") ~ "post_corner"
+    ),
+    in_motion = toupper(as.character(in_motion_at_ball_snap)) %in% "TRUE"
+  ) %>%
+  filter(!is.na(family))
+
+# season_metrics() reads model_routes, so swap it in briefly
+keep_routes  <- model_routes
+model_routes <- surface_routes
+surface_file <- file.path(data_dir, "route_metrics_all.csv")
+if (rerun_surface_metrics || !file.exists(surface_file)) {
+  surface_metrics <- bind_rows(lapply(sort(unique(model_routes$season)),
+                                      season_metrics))
+  write.csv(surface_metrics, surface_file, row.names = FALSE)
+} else {
+  surface_metrics <- read.csv(surface_file)
+}
+model_routes <- keep_routes
+
+weather_for_surface <- weather_flags %>%
+  select(game_id, indoor, temp_text, wind_text, wet)
+
+surface_data <- surface_routes %>%
+  inner_join(surface_metrics, by = keys) %>%
+  left_join(surface_games, by = "game_id") %>%
+  left_join(weather_for_surface, by = "game_id") %>%
+  mutate(
+    outdoor = as.integer(!indoor),
+    # weather terms are zero indoors; temperature is centred at 60F
+    temp_out = if_else(outdoor == 1,
+                       (coalesce(temp_text, 60) - 60) / 10, 0),
+    wind_out = if_else(outdoor == 1, coalesce(wind_text, 0) / 10, 0),
+    wet = as.integer(wet %in% TRUE),
+    coverage = coalesce(team_coverage_man_zone, "unknown"),
+    cushion_missing = as.integer(is.na(cushion)),
+    cushion = coalesce(cushion, median(cushion, na.rm = TRUE)),
+    moving = in_motion | coalesce(snap_speed > max_snap_speed, FALSE)
+  ) %>%
+  filter(!moving, !is.na(value), !is.na(turf), !is.na(stadium_id))
+
+# Sample size by surface: stadiums matter most
+surface_data %>%
+  group_by(surface = if_else(turf == 1, "turf", "grass")) %>%
+  summarise(stadiums = n_distinct(stadium_id), games = n_distinct(game_id),
+            players = n_distinct(nfl_id), routes = n(),
+            outdoor_games = n_distinct(game_id[outdoor == 1]),
+            .groups = "drop") %>%
+  show_table(caption = "Sample by surface")
+```
+
+### 9.1 Does surface change movement on average?
+
+```{r surface-average}
+surface_terms <- function(d, outdoor_only = FALSE) {
+  terms <- c("turf", "temp_out", "wind_out", "wet", "cushion", "cushion_missing")
+  if (!outdoor_only) terms <- c(terms, "outdoor")
+  for (v in c("route_ran", "coverage")) {
+    if (n_distinct(d[[v]]) > 1) terms <- c(terms, v)
+  }
+  terms
+}
+
+surface_re <- c("(1 | nfl_id)", "(1 | game_id)", "(1 | stadium_id)")
+
+fit_surface <- function(fam, variant) {
+  d <- surface_data %>% filter(family == fam)
+  if (variant == "pre_throw") d <- filter(d, pre_throw %in% TRUE)
+  if (variant == "outdoor") d <- filter(d, outdoor == 1)
+  terms <- surface_terms(d, outdoor_only = variant == "outdoor")
+  if (fam %in% c("hitch", "in_out", "post_corner")) terms <- c(terms, "depth")
+
+  fit <- lmerTest::lmer(reformulate(c(terms, surface_re), "value"), data = d)
+  co <- coef(summary(fit))["turf", ]
+  data.frame(
+    family = fam, variant = variant, routes = nrow(d),
+    stadiums_grass = n_distinct(d$stadium_id[d$turf == 0]),
+    stadiums_turf = n_distinct(d$stadium_id[d$turf == 1]),
+    grass_mean = mean(d$value[d$turf == 0]),
+    turf_minus_grass = co[["Estimate"]],
+    low_sd  = (co[["Estimate"]] - 1.96 * co[["Std. Error"]]) / sd(d$value),
+    high_sd = (co[["Estimate"]] + 1.96 * co[["Std. Error"]]) / sd(d$value),
+    effect_sd = co[["Estimate"]] / sd(d$value),
+    p = co[["Pr(>|t|)"]]
+  )
+}
+
+surface_families <- c("go", "cross", "hitch", "in_out", "post_corner")
+avg <- bind_rows(lapply(c("all", "outdoor", "pre_throw"), function(v) {
+  bind_rows(lapply(surface_families, fit_surface, variant = v)) %>%
+    mutate(q = p.adjust(p, method = "BH"))   # 5 tests per variant
+}))
+
+avg %>%
+  mutate(across(c(grass_mean, turf_minus_grass, effect_sd, low_sd, high_sd),
+                ~ round(.x, 3)),
+         p = signif(p, 2), q = signif(q, 2)) %>%
+  show_table(caption = "Turf minus grass", longtable = TRUE)
+```
+
+For GO, CROSS, POST and CORNER, a positive estimate means turf is slower; for
+hitch (deceleration) and breaks (lateral acceleration) it means turf is stronger.
+`outdoor` compares grass with outdoor turf only, so a roof or temperature
+difference cannot explain it.
+
+### 9.2 Do players differ in how they respond to turf?
+
+Only worth reading for families where 9.1 shows something, or all five if you
+want the full picture.
+
+```{r surface-spread}
+fit_turf_spread <- function(d) {
+  terms <- surface_terms(d)
+  if (d$family[1] %in% c("hitch", "in_out", "post_corner")) {
+    terms <- c(terms, "depth")
+  }
+  m0 <- lme4::lmer(reformulate(c(terms, surface_re), "value"), data = d)
+  m1 <- lme4::lmer(
+    reformulate(c(terms, surface_re, "(0 + turf | nfl_id)"), "value"),
+    data = d)
+  vc <- as.data.frame(lme4::VarCorr(m1))
+  lr <- max(0, as.numeric(2 * (logLik(m1) - logLik(m0))))
+  data.frame(player_sd = vc$sdcor[vc$var1 %in% "turf"][1] / sd(d$value),
+             lr = lr, p = 0.5 * pchisq(lr, 1, lower.tail = FALSE))
+}
+
+# Shuffle surface labels across stadiums (not games): surface is fixed per stadium
+shuffle_turf <- function(d) {
+  observed <- fit_turf_spread(d)$lr
+  st <- distinct(d, stadium_id, turf)
+  fake <- replicate(n_perm_surface, {
+    lab <- setNames(sample(st$turf), st$stadium_id)
+    d$turf <- unname(lab[as.character(d$stadium_id)])
+    fit_turf_spread(d)$lr
+  })
+  (1 + sum(fake >= observed)) / (n_perm_surface + 1)
+}
+
+# Split stadiums (within each surface) into halves; does a player's
+# turf-minus-grass difference repeat across the halves?
+split_turf <- function(d, min_n = 3) {
+  d$res <- resid(lm(reformulate(setdiff(surface_terms(d), "turf"), "value"),
+                    data = d))
+  st <- distinct(d, stadium_id, turf)
+  runs <- replicate(n_split_surface, {
+    halves <- st %>%
+      group_by(turf) %>%
+      mutate(half = factor(sample(rep(c("a", "b"), length.out = n())),
+                           levels = c("a", "b"))) %>%
+      ungroup() %>% select(stadium_id, half)
+    player <- d %>%
+      inner_join(halves, by = "stadium_id") %>%
+      group_by(nfl_id, half) %>%
+      filter(sum(turf == 1) >= min_n, sum(turf == 0) >= min_n) %>%
+      summarise(diff = mean(res[turf == 1]) - mean(res[turf == 0]),
+                .groups = "drop") %>%
+      pivot_wider(names_from = half, values_from = diff,
+                  names_expand = TRUE) %>%
+      filter(!is.na(a), !is.na(b))
+    if (nrow(player) < 5) c(NA, nrow(player)) else
+      c(cor(player$a, player$b), nrow(player))
+  })
+  data.frame(r_median = median(runs[1, ], na.rm = TRUE),
+             r_low = unname(quantile(runs[1, ], 0.05, na.rm = TRUE)),
+             r_high = unname(quantile(runs[1, ], 0.95, na.rm = TRUE)),
+             players = median(runs[2, ]))
+}
+
+spread <- bind_rows(lapply(surface_families, function(fam) {
+  d <- filter(surface_data, family == fam)
+  cbind(family = fam, fit_turf_spread(d)[, c("player_sd", "p")],
+        p_shuffle = shuffle_turf(d), split_turf(d))
+})) %>%
+  mutate(q = p.adjust(p, method = "BH"))
+
+spread %>%
+  mutate(across(c(player_sd, r_median, r_low, r_high), ~ round(.x, 2)),
+         across(c(p, q, p_shuffle), ~ signif(.x, 2))) %>%
+  show_table(caption = "Player differences in turf response")
+```
+
+`player_sd` is in standard deviations of the metric. As with weather, a result
+counts only if `p_shuffle` is below 0.05 **and** the split-half correlation is
+clearly above zero.
+
+
+
+```{r}
+library(tidyverse)
+
+data_dir <- "/Users/shanefaberman/Downloads/nfl-big-data-bowl-2027"
+
+combine_tracking <- read_csv(file.path(data_dir, "combine_tracking.csv"), show_col_types = FALSE)
+player_play      <- read_csv(file.path(data_dir, "player_play.csv"), show_col_types = FALSE)
+games            <- read_csv(file.path(data_dir, "games.csv"), show_col_types = FALSE)
+
+# Inspect combine_tracking column names first so we identify the trial/rep ID column cleanly
+print(names(combine_tracking))
+
+# 1. Isolate WR Combine tracking rows
+wr_ids <- players %>%
+  filter(nfl_position == "WR") %>%
+  select(nfl_id, display_name, draft_round)
+
+wr_combine <- combine_tracking %>%
+  inner_join(wr_ids, by = "nfl_id")
+
+
+# Summary of WR Combine Drills: Frames, Distinct Reps, and Unique WRs
+drill_summary <- wr_combine %>%
+  mutate(rep_uid = .data[["attempt"]]) %>% 
+  group_by(drill_name) %>%
+  summarise(
+    total_frames = n(),
+    distinct_reps = n_distinct(paste(nfl_id, rep_uid, sep = "_")),
+    unique_wrs = n_distinct(nfl_id),
+    avg_frames_per_rep = round(total_frames / distinct_reps, 1),
+    .groups = "drop"
+  ) %>%
+  arrange(desc(unique_wrs), desc(distinct_reps))
+
+print(drill_summary, n = 30)
+
+# 3. Regular-Season In-Game Route Counts per WR
+wr_game_routes <- player_play %>%
+  inner_join(wr_ids, by = "nfl_id") %>%
+  left_join(games %>% select(game_id, season, season_type), by = "game_id") %>%
+  filter(
+    season_type == "REG",
+    play_nullified_by_penalty == "N",
+    !is.na(route_ran),
+    route_ran != ""
+  ) %>%
+  count(nfl_id, route_ran, name = "game_reps")
+
+# 4. Map Combine Drills -> Route Families & Check Player Overlap
+drill_map <- tribble(
+  ~drill_name,               ~route_family,       ~mapped_game_routes,
+  "GO_ROUTE_RIGHT",          "Vertical / Fade",   c("GO"),
+  "RED_ZONE_FADE_RIGHT",     "Vertical / Fade",   c("GO"),
+  "SPEED_OUT_LEFT",          "Out",               c("OUT"),
+  "SPEED_OUT_ROUTE_LEFT",    "Out",               c("OUT"),
+  "COMEBACK_ROUTE_RIGHT",    "Stop / Comeback",   c("HITCH"),
+  "CURL_ROUTE_RIGHT",        "Stop / Comeback",   c("HITCH"),
+  "POST_CORNER_ROUTE_LEFT",  "Deep Break",        c("POST", "CORNER"),
+  "POST_CORNER_ROUTE_RIGHT", "Deep Break",        c("POST", "CORNER"),
+  "SLOT_SAIL_ROUTE_RIGHT",   "Deep Break",        c("POST", "CORNER"),
+  "DAGGER_ROUTE_LEFT",       "Dig / In-Breaking", c("IN", "CROSS"),
+  "SLOT_STRIKE_ROUTE_LEFT",  "Dig / In-Breaking", c("IN", "CROSS"),
+  "SLANT_ROUTE_LEFT",        "Slant",             c("SLANT")
+)
+
+# Players who ran at least one drill in each mapped route family at the Combine
+combine_family_wrs <- wr_combine %>%
+  mutate(rep_uid = .data[["attempt"]]) %>% 
+  inner_join(drill_map %>% select(drill_name, route_family), by = "drill_name") %>%
+  group_by(route_family, nfl_id) %>%
+  summarise(combine_reps = n_distinct(rep_uid), .groups = "drop")
+
+# Players' matching in-game route totals per route family
+game_family_wrs <- drill_map %>%
+  distinct(route_family, mapped_game_routes) %>%
+  unnest(mapped_game_routes) %>%
+  inner_join(wr_game_routes, by = c("mapped_game_routes" = "route_ran")) %>%
+  group_by(route_family, nfl_id) %>%
+  summarise(game_reps = sum(game_reps), .groups = "drop")
+
+# Overlap table: WRs with BOTH Combine drill data and >= 10 / >= 15 NFL game routes
+overlap_summary <- combine_family_wrs %>%
+  left_join(game_family_wrs, by = c("route_family", "nfl_id")) %>%
+  mutate(game_reps = coalesce(game_reps, 0L)) %>%
+  group_by(route_family) %>%
+  summarise(
+    wrs_with_combine_drill = n_distinct(nfl_id),
+    wrs_with_1plus_game    = sum(game_reps >= 1),
+    wrs_with_10plus_game   = sum(game_reps >= 10),
+    wrs_with_15plus_game   = sum(game_reps >= 15),
+    median_game_reps       = median(game_reps[game_reps > 0]),
+    .groups = "drop"
+  ) %>%
+  arrange(desc(wrs_with_15plus_game))
+
+print(overlap_summary)
+```
+

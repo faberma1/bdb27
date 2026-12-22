@@ -1,0 +1,628 @@
+---
+title: "BDB 2027 Pass Rush, Step 2b: Blocker-Based Labels"
+author: "Shane Faberman"
+output: pdf_document
+header-includes:
+  - \usepackage{longtable}
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE)
+```
+
+## Purpose
+
+Step 2 classified rush paths using the middle of the field as the reference, and
+the classes did not line up with how rushers attacked blockers. Only rookie
+offensive linemen are tracked, so a blocker is available on some snaps. To keep
+the matchup meaningful the analysis is limited to **edge-aligned rushers and
+offensive tackles** (a tracked guard or center is rarely an edge rusher's primary
+blocker), with the tackle on the rusher's side of the field. This
+notebook uses those snaps to build **labels from the rusher's relationship to
+his blocker**, which step 2c will use to train a path-only classifier.
+
+Labels describe how the matchup played out, not what the rusher intended. They
+are built from three questions, each answered over the same window as step 2:
+
+1. Was the lineman actually his blocker (did they come within `engage_yards`)?
+2. Which shoulder was the rusher on when contact ended: outside, inside, or
+   head-up (on the blocker's chest)?
+3. How long were they in contact?
+
+**One time constant** (`contact_sec`) is the only duration in the labels:
+head-up contact shorter than it is "brief" (a graze) and at least as long is
+"sustained" (a bull rush). Section 6 shows how the labels change if it is 0.3,
+0.5 or 0.7.
+
+## 0. Configuration
+
+```{r config}
+cfg <- list(
+  data_dir = "/Users/shanefaberman/Downloads/nfl-big-data-bowl-2027",
+  seasons = 2023:2025,
+  contact_sec = 0.5,      # THE time constant: brief contact < this <= sustained
+  match_yards = 5,        # a lineman must be this close to the rusher at the snap
+  engage_yards = 2.0,     # within this distance, the lineman is his blocker
+  shoulder_yards = 0.5,   # beyond this lateral offset he is on a shoulder
+  rusher_alignments = "EDGE",   # NGS alignment of the rusher at the snap
+  blocker_alignments = "T",     # alignment of the lineman on that play
+  frame_sec = 0.1,        # tracking runs at 10 frames per second
+  field_center_y = 53.33 / 2,
+  plots_per_label = 9,
+  seed = 2027,
+  rebuild_cache = FALSE
+)
+cfg$cache_dir <- file.path(cfg$data_dir, "cache_pass_rush")
+set.seed(cfg$seed)
+```
+
+```{r libraries}
+library(dplyr)
+library(tidyr)
+library(stringr)
+library(knitr)
+library(ggplot2)
+
+source("bdb27_pass_rush_helpers.R")
+```
+
+## 1. Load steps 1 and 2
+
+```{r load}
+for (f in c("snaps.rds", "rush_tracking.rds", "path_classes.rds")) {
+  if (!file.exists(file.path(cfg$cache_dir, f))) {
+    stop("Missing ", f, ". Run steps 1 and 2 first.")
+  }
+}
+
+paths    <- readRDS(file.path(cfg$cache_dir, "path_classes.rds"))
+cached   <- readRDS(file.path(cfg$cache_dir, "rush_tracking.rds"))
+rules    <- paths$rules                 # horizon_sec comes from step 2
+features <- paths$features %>% filter(group == "rush")
+info     <- paths$snap_info %>% filter(group == "rush")
+
+# Only snaps long enough to measure a path (the same snaps as step 2)
+usable <- features %>%
+  filter(class != "too_short", lined_up_position %in% cfg$rusher_alignments)
+
+rusher_frames <- cached$tracking %>%
+  semi_join(usable, by = keys) %>%
+  orient_frames(info) %>%
+  arrange(game_id, play_id, nfl_id, t)
+```
+
+## 2. Which rookie linemen were on the field?
+
+```{r find-linemen}
+players <- read_bdb("players.csv", c("nfl_id", "display_name", "nfl_position"))
+ol_ids  <- players$nfl_id[players$nfl_position %in% c("T", "G", "C")]
+
+games <- read_bdb("games.csv", c("game_id", "season", "season_type")) %>%
+  filter(season_type == "REG", season %in% cfg$seasons) %>%
+  select(game_id, season)
+
+ol_plays <- read_bdb("player_play.csv", c(keys, "team_abbr", "lined_up_position")) %>%
+  filter(nfl_id %in% ol_ids, lined_up_position %in% cfg$blocker_alignments) %>%
+  select(-lined_up_position) %>%
+  inner_join(games, by = "game_id") %>%
+  rename(ol_id = nfl_id, ol_team = team_abbr)
+
+# Linemen on the same play, on the offense (the rusher's opponent)
+rush_ol <- info %>%
+  select(game_id, play_id, nfl_id, possession_team) %>%
+  inner_join(ol_plays, by = c("game_id", "play_id"),
+             relationship = "many-to-many") %>%
+  filter(ol_team == possession_team)
+
+tibble(
+  usable_edge_rush_snaps = nrow(usable),
+  with_a_rookie_tackle_on_field = n_distinct(semi_join(rush_ol[keys], usable, by = keys)),
+  distinct_tackles = n_distinct(rush_ol$ol_id)
+) %>% show_table(caption = "Rookie tackles on the field")
+```
+
+## 3. Tracking for those linemen
+
+```{r ol-tracking}
+ol_file <- file.path(cfg$cache_dir, "ol_tracking.rds")
+ol_keys <- distinct(rush_ol, game_id, play_id, ol_id) %>% rename(nfl_id = ol_id)
+signature <- paste(nrow(ol_keys), sum(as.numeric(ol_keys$game_id)),
+                   sum(as.numeric(ol_keys$play_id)),
+                   sum(as.numeric(ol_keys$nfl_id)))
+
+cached_ol <- if (!cfg$rebuild_cache && file.exists(ol_file)) readRDS(ol_file) else NULL
+if (is.list(cached_ol) && !is.data.frame(cached_ol) &&
+    identical(cached_ol$signature, signature)) {
+  ol_tracking <- cached_ol$tracking
+} else {
+  ol_tracking <- bind_rows(lapply(cfg$seasons, function(yr) {
+    data.table::fread(
+      file.path(cfg$data_dir, paste0("game_tracking_", yr, ".csv")),
+      select = c(keys, "time", "x", "y", "s", "event"),
+      colClasses = list(character = "time"),
+      na.strings = c("", "NA", "null"),
+      data.table = FALSE, showProgress = FALSE
+    ) %>%
+      semi_join(ol_keys, by = keys)
+  })) %>%
+    mutate(time = as.POSIXct(time, format = "%Y-%m-%dT%H:%M:%OS", tz = "UTC"))
+  saveRDS(list(signature = signature, tracking = ol_tracking), ol_file)
+}
+
+# Flip like the rushers; frames are matched to rushers by clock time
+ol_frames <- ol_tracking %>%
+  rename(ol_id = nfl_id) %>%
+  orient_frames(distinct(info, game_id, play_id, flip, los_x),
+                by = c("game_id", "play_id")) %>%
+  select(game_id, play_id, ol_id, time, b_x = x_o, b_y = y_o,
+         b_depth = depth) %>%
+  distinct(game_id, play_id, ol_id, time, .keep_all = TRUE)
+```
+
+## 4. Pick each rusher's blocker
+
+A lineman must start within `match_yards` of the rusher. If more than one
+tracked lineman qualifies, the one the rusher gets closest to during the window
+is taken as his blocker.
+
+```{r pairs}
+pair_frames <- rusher_frames %>%
+  select(all_of(keys), time, t, x_o, y_o, depth) %>%
+  inner_join(ol_frames, by = c("game_id", "play_id", "time"),
+             relationship = "many-to-many") %>%
+  filter(t >= 0, t <= rules$horizon_sec + 0.05) %>%
+  mutate(dist = sqrt((x_o - b_x)^2 + (y_o - b_y)^2))
+
+pair_summary <- pair_frames %>%
+  group_by(across(all_of(c(keys, "ol_id")))) %>%
+  summarise(
+    dist_at_snap = dist[which.min(t)], min_dist = min(dist),
+    # the tackle must start on the same side of the field center as the rusher
+    same_side = sign(b_y[which.min(t)] - cfg$field_center_y) ==
+      sign(y_o[which.min(t)] - cfg$field_center_y),
+    .groups = "drop")
+
+chosen <- pair_summary %>%
+  filter(dist_at_snap <= cfg$match_yards, same_side) %>%
+  group_by(across(all_of(keys))) %>%
+  slice_min(min_dist, n = 1, with_ties = FALSE) %>%
+  ungroup()
+
+tibble(
+  step = c("usable edge rush snaps",
+           "a rookie tackle on the field",
+           "tackle within match_yards at the snap",
+           "... and on the rusher's side of the field",
+           "... and he comes within engage_yards (blocker is his man)"),
+  snaps = c(nrow(usable),
+            n_distinct(semi_join(rush_ol[keys], usable, by = keys)),
+            n_distinct(filter(pair_summary, dist_at_snap <= cfg$match_yards)[keys]),
+            nrow(chosen),
+            sum(chosen$min_dist <= cfg$engage_yards))
+) %>% show_table(caption = "How many snaps survive each matchup requirement")
+
+usable %>%
+  left_join(select(chosen, all_of(keys), min_dist), by = keys) %>%
+  group_by(alignment = lined_up_position) %>%
+  summarise(
+    usable_snaps = n(),
+    with_blocker_nearby = sum(!is.na(min_dist)),
+    share_with_blocker = round(mean(!is.na(min_dist)), 3),
+    blocker_is_his_man = sum(min_dist <= cfg$engage_yards, na.rm = TRUE),
+    .groups = "drop"
+  ) %>%
+  show_table(caption = "Coverage by alignment (shares are of all usable snaps)")
+
+usable %>%
+  left_join(select(chosen, all_of(keys), min_dist), by = keys) %>%
+  group_by(season) %>%
+  summarise(usable_snaps = n(),
+            with_blocker_nearby = sum(!is.na(min_dist)),
+            share = round(with_blocker_nearby / usable_snaps, 3),
+            blocker_is_his_man = sum(min_dist <= cfg$engage_yards, na.rm = TRUE),
+            .groups = "drop") %>%
+  show_table(caption = "Coverage by season")
+```
+
+## 5. The rusher relative to the blocker
+
+For each pair, over the first `horizon_sec` seconds:
+
+- `rel_out`: how far outside the blocker the rusher is (positive toward the
+  sideline on the blocker's side, negative toward the middle);
+- **contact**: frames within `engage_yards`; `contact_sec` is their total time;
+- **passed**: the rusher is level with or deeper than the blocker; `pass_side`
+  is outside, inside or middle (within `shoulder_yards` of the blocker) when
+  that happens.
+
+```{r relative}
+#' Which shoulder of the blocker the rusher is on, from his lateral offset.
+lane_of <- function(rel_out, contact_sec, shoulder) {
+  case_when(
+    is.na(rel_out) | contact_sec == 0 ~ NA_character_,
+    rel_out > shoulder ~ "outside shoulder",
+    rel_out < -shoulder ~ "inside shoulder",
+    TRUE ~ "head-up")
+}
+
+relative_one <- function(d, cfg) {
+  d <- d[order(d$t), ]
+  side <- if (d$b_y[1] >= cfg$field_center_y) 1 else -1
+  rel_out   <- side * (d$y_o - d$b_y)
+  rel_depth <- d$depth - d$b_depth
+  contact   <- d$dist <= cfg$engage_yards
+  first_contact <- which(contact)[1]
+  last_contact  <- if (any(contact)) max(which(contact)) else NA_integer_
+  passed_at     <- which(rel_depth >= 0)[1]
+  data.frame(
+    game_id = d$game_id[1], play_id = d$play_id[1], nfl_id = d$nfl_id[1],
+    ol_id = d$ol_id[1],
+    min_dist = min(d$dist),
+    contact_sec = sum(contact) * cfg$frame_sec,
+    rel_out_at_snap = rel_out[1],
+    rel_out_first_contact = rel_out[first_contact],
+    rel_out_last_contact = rel_out[last_contact],
+    rel_out_end = rel_out[nrow(d)],
+    passed = !is.na(passed_at),
+    rel_out_at_pass = rel_out[passed_at],
+    t_first_contact = d$t[first_contact]
+  )
+}
+
+pair_list <- pair_frames %>%
+  semi_join(chosen, by = c(keys, "ol_id")) %>%
+  split(paste(.$game_id, .$play_id, .$nfl_id, .$ol_id))
+
+relative <- bind_rows(lapply(pair_list, relative_one, cfg = cfg)) %>%
+  mutate(
+    # which shoulder he is on when contact ends
+    lane = lane_of(rel_out_last_contact, contact_sec, cfg$shoulder_yards),
+    pass_side = case_when(
+      !passed ~ NA_character_,
+      rel_out_at_pass > cfg$shoulder_yards ~ "outside",
+      rel_out_at_pass < -cfg$shoulder_yards ~ "inside",
+      TRUE ~ "middle"),
+    aligned = case_when(
+      rel_out_at_snap > cfg$shoulder_yards ~ "outside of blocker",
+      rel_out_at_snap < -cfg$shoulder_yards ~ "inside of blocker",
+      TRUE ~ "head-up at snap")
+  ) %>%
+  left_join(select(usable, all_of(keys), class, display_name, season,
+                   lined_up_position, advance_h, speed_loss, peak_speed,
+                   player_get_off),
+            by = keys)
+rm(pair_list)
+```
+
+## 6. Labels
+
+Rules, applied in order. They use only the single time constant,
+`engage_yards` and `shoulder_yards`.
+
+1. **No label**: the lineman never comes within `engage_yards`, so he was
+   probably not this rusher's blocker.
+2. **outside_speed**: on the blocker's outside shoulder when contact ends. This is
+   the speed, bend or rip lane; without hand data they cannot be told apart.
+3. **inside**: on the blocker's inside shoulder when contact ends.
+4. **bull**: head-up on the blocker with sustained contact.
+5. **other**: head-up with only brief contact (a graze).
+
+Whether the rusher also got *past* the blocker is recorded (`passed`,
+`pass_side`) but not used, because blockers usually slide back with the rusher
+and few rushers get past within the window.
+
+```{r labels}
+assign_label <- function(r, contact_sec, cfg, shoulder = cfg$shoulder_yards) {
+  lane <- lane_of(r$rel_out_last_contact, r$contact_sec, shoulder)
+  case_when(
+    is.na(r$min_dist) | r$min_dist > cfg$engage_yards ~ NA_character_,
+    lane == "outside shoulder" ~ "outside_speed",
+    lane == "inside shoulder" ~ "inside",
+    lane == "head-up" & r$contact_sec >= contact_sec ~ "bull",
+    TRUE ~ "other"
+  )
+}
+
+relative$label <- assign_label(relative, cfg$contact_sec, cfg)
+
+# How much does the one time constant matter?
+bind_rows(lapply(c(0.3, 0.5, 0.7), function(tt) {
+  relative %>%
+    mutate(label = assign_label(., tt, cfg)) %>%
+    filter(!is.na(label)) %>%
+    count(label) %>%
+    mutate(contact_sec = tt, share = round(n / sum(n), 3))
+})) %>%
+  select(-n) %>%
+  pivot_wider(names_from = contact_sec, values_from = share, values_fill = 0,
+              names_prefix = "share_at_") %>%
+  show_table(caption = "Label shares if the time constant were 0.3, 0.5 or 0.7")
+
+# The lateral cutoff matters more than the time constant: see the histogram below
+bind_rows(lapply(c(0.25, 0.5, 0.75, 1.0), function(sh) {
+  relative %>%
+    mutate(label = assign_label(., cfg$contact_sec, cfg, shoulder = sh)) %>%
+    filter(!is.na(label)) %>%
+    count(label) %>%
+    mutate(shoulder_yards = sh, share = round(n / sum(n), 3))
+})) %>%
+  select(-n) %>%
+  pivot_wider(names_from = shoulder_yards, values_from = share, values_fill = 0,
+              names_prefix = "share_at_") %>%
+  show_table(caption = "Label shares if the shoulder cutoff were 0.25, 0.5, 0.75 or 1.0 yards")
+
+relative %>%
+  filter(!is.na(label)) %>%
+  count(label) %>%
+  mutate(share = round(n / sum(n), 3)) %>%
+  show_table(caption = "Labeled snaps (blocker is his man)")
+
+relative %>%
+  filter(!is.na(label)) %>%
+  count(aligned, label) %>%
+  pivot_wider(names_from = label, values_from = n, values_fill = 0) %>%
+  show_table(caption = "Alignment relative to the blocker vs. label")
+
+# Moves that change lane: lined up on one side, ended on another
+relative %>%
+  filter(!is.na(label)) %>%
+  count(aligned, lane) %>%
+  pivot_wider(names_from = lane, values_from = n, values_fill = 0) %>%
+  show_table(caption = "Alignment at the snap vs. shoulder at the end of contact")
+```
+
+### Do the labels behave sensibly?
+
+A speed rush should have the fastest get-off and top speed, and a bull rush
+should lose the most speed and spend the longest in contact. These are checks on
+the labels, not inputs to them.
+
+```{r label-profile}
+relative %>%
+  filter(!is.na(label)) %>%
+  group_by(label) %>%
+  summarise(
+    snaps = n(),
+    advance = round(median(advance_h, na.rm = TRUE), 1),
+    peak_speed = round(median(peak_speed, na.rm = TRUE), 1),
+    speed_loss = round(median(speed_loss, na.rm = TRUE), 2),
+    get_off_sec = round(median(player_get_off, na.rm = TRUE), 2),
+    contact_sec = round(median(contact_sec), 2),
+    first_contact_sec = round(median(t_first_contact, na.rm = TRUE), 2),
+    .groups = "drop"
+  ) %>%
+  show_table(caption = "Typical rush by label")
+
+relative %>%
+  filter(!is.na(label), class %in% c("outside_speed", "inside", "bull", "unclear")) %>%
+  count(class, label) %>%
+  group_by(class) %>%
+  mutate(share = round(n / sum(n), 3)) %>%
+  ungroup() %>%
+  select(-n) %>%
+  pivot_wider(names_from = label, values_from = share, values_fill = 0) %>%
+  show_table(caption = "Share of each step 2 class by blocker label (rows sum to 1)")
+```
+
+### Where do the lane boundaries fall?
+
+If the three lanes were separate groups, the first histogram would show distinct
+humps near -1, 0 and +1 yards. A single hump means the split at `shoulder_yards`
+cuts through a continuous spread, and the shares then depend on that cutoff. A
+cutoff should not sit on the tallest bar; players are about 0.6 yards across, so
+a rusher engaged on a shoulder has his center roughly 0.5 to 0.75 yards from the
+blocker's, and a cutoff of 0.5 puts that contact on the shoulder side.
+
+```{r distributions, fig.width=7.5, fig.height=3.2}
+relative %>%
+  filter(!is.na(label)) %>%
+  ggplot(aes(rel_out_last_contact)) +
+  geom_histogram(binwidth = 0.25, fill = "grey60", colour = "white") +
+  geom_vline(xintercept = c(-1, 1) * cfg$shoulder_yards, linetype = "dashed") +
+  facet_wrap(~ aligned, ncol = 3) +
+  labs(x = "Rusher's position across from the blocker when contact ends (yards; positive = outside)",
+       y = "Snaps") +
+  theme_bw(base_size = 8)
+
+relative %>%
+  filter(!is.na(label), lane == "head-up") %>%
+  ggplot(aes(contact_sec)) +
+  geom_histogram(binwidth = cfg$frame_sec * 2, fill = "grey60", colour = "white") +
+  geom_vline(xintercept = cfg$contact_sec, linetype = "dashed") +
+  labs(x = "Seconds in contact (head-up snaps only)", y = "Snaps") +
+  theme_bw(base_size = 8)
+```
+
+### Edge rushers only, next to published charting rates
+
+The matched snaps include many interior alignments, where bull rushes are far
+more common, so compare edge alignments on their own. The benchmark is Sports
+Info Solutions' charted edge-rush move rates
+(https://www.sportsinfosolutions.com/2026/07/21/digging-into-our-pass-rush-detail-charting/),
+regrouped into our three lanes: power moves (bull rush, speed-to-power, long
+arm), outside moves, and inside moves. **Check each rate against that page
+before citing it**; the regrouping is a judgment call, and the page's no-move,
+unblocked and stunt snaps are removed so the shares are comparable to ours,
+which only label snaps with real contact.
+
+```{r benchmark}
+relative %>%
+  filter(!is.na(label)) %>%
+  count(lined_up_position, label) %>%
+  group_by(lined_up_position) %>%
+  mutate(share = round(n / sum(n), 3)) %>%
+  ungroup() %>%
+  select(-n) %>%
+  pivot_wider(names_from = label, values_from = share, values_fill = 0) %>%
+  show_table(caption = "Label shares by alignment")
+
+charted <- tibble::tribble(
+  ~label,          ~charted_rate,
+  "bull",          0.44,   # bull rush 27 + speed-to-power 12 + long arm 5
+  "outside_speed", 0.23,   # swipe 8 + rip 6 + speed 6 + swim 2 + push-pull 1
+  "inside",        0.11    # inside cross 5 + cross chop 4 + spin 2
+) %>%
+  mutate(charted_share = round(charted_rate / sum(charted_rate), 3))
+
+relative %>%
+  filter(!is.na(label), label != "other", lined_up_position == "EDGE") %>%
+  count(label) %>%
+  mutate(our_edge_share = round(n / sum(n), 3)) %>%
+  left_join(charted, by = "label") %>%
+  select(label, snaps = n, our_edge_share, charted_share) %>%
+  show_table(caption = "Edge rushers: our label shares vs. charted move shares")
+```
+
+## 7. Rusher and blocker on the field
+
+Each panel is a 10 by 10 yard patch of the field, centered on where the rusher
+lined up, with the offense moving left to right. Yard lines, the line of
+scrimmage (blue), hash marks and the sideline (when in view) are at their true
+positions, and the stripes are the field's 5-yard bands.
+
+- The dots are the rusher every 0.1 seconds, yellow at the snap to red at the end
+  of the window. The thick black line is the blocker.
+- Circles (about a yard across) are the two players at the snap and when
+  contact ends.
+- At the end of contact, the dashed lines are the blocker's shoulders
+  (`shoulder_yards` either side of his center), and the labels name the three
+  lanes: outside (toward the nearest sideline), head-up and inside.
+
+```{r field-plots, fig.width=8.5, fig.height=8.5, results='asis'}
+field_view <- list(u = c(-7, 3), v = c(-5, 5))   # yards from the line, yards across
+
+circle_pts <- function(cx, cy, r = 0.5, n = 24) {
+  a <- seq(0, 2 * pi, length.out = n)
+  data.frame(px = cx + r * cos(a), py = cy + r * sin(a))
+}
+
+field_plot <- function(pick) {
+  rusher <- rusher_frames %>%
+    semi_join(pick, by = keys) %>%
+    filter(t >= 0, t <= rules$horizon_sec) %>%
+    select(all_of(keys), time, t, r_x = x_o, r_y = y_o, los_x)
+  blocker <- ol_frames %>%
+    inner_join(distinct(pick, game_id, play_id, nfl_id, ol_id),
+               by = c("game_id", "play_id", "ol_id")) %>%
+    select(all_of(keys), time, b_x, b_y)
+
+  d <- inner_join(rusher, blocker, by = c(keys, "time")) %>%
+    left_join(select(pick, all_of(keys), display_name, label, lane, contact_sec),
+              by = keys) %>%
+    group_by(across(all_of(keys))) %>%
+    mutate(y_c = round(first(r_y))) %>%
+    ungroup() %>%
+    mutate(
+      panel = paste0(display_name, " ", game_id, "-", play_id, "\n", label,
+                     " | ", lane, " | contact ", contact_sec, "s"),
+      ru = r_x - los_x, rv = r_y - y_c, bu = b_x - los_x, bv = b_y - y_c,
+      dist = sqrt((r_x - b_x)^2 + (r_y - b_y)^2)
+    )
+
+  panels <- d %>% group_by(panel) %>%
+    summarise(los_x = first(los_x), y_c = first(y_c), .groups = "drop")
+  u_all <- seq(ceiling(field_view$u[1]), floor(field_view$u[2]))
+
+  yard_lines <- panels %>% tidyr::crossing(u = u_all) %>%
+    mutate(heavy = (los_x + u) %% 5 == 0, is_los = u == 0)
+  hash_marks <- panels %>% tidyr::crossing(u = u_all, hash = c(23.583, 29.75)) %>%
+    mutate(v = hash - y_c) %>% filter(abs(v) <= 5.5)
+  sidelines <- panels %>% tidyr::crossing(side_y = c(0, 53.33)) %>%
+    mutate(v = side_y - y_c) %>% filter(abs(v) <= 5.5)
+  stripes <- panels %>%
+    tidyr::crossing(k = seq(floor((20 + field_view$u[1]) / 5) - 2, 40)) %>%
+    mutate(xmin = 5 * k - los_x, xmax = 5 * (k + 1) - los_x,
+           band = factor(k %% 2)) %>%
+    filter(xmax > field_view$u[1], xmin < field_view$u[2])
+
+  start <- d %>% group_by(panel) %>% slice_min(t, n = 1, with_ties = FALSE) %>%
+    ungroup()
+  last <- d %>% filter(dist <= cfg$engage_yards) %>% group_by(panel) %>%
+    slice_max(t, n = 1, with_ties = FALSE) %>% ungroup()
+
+  bodies <- bind_rows(
+    start %>% transmute(panel, who = "rusher", cu = ru, cv = rv),
+    start %>% transmute(panel, who = "blocker", cu = bu, cv = bv),
+    last  %>% transmute(panel, who = "rusher", cu = ru, cv = rv),
+    last  %>% transmute(panel, who = "blocker", cu = bu, cv = bv)
+  ) %>%
+    mutate(id = row_number()) %>%
+    rowwise() %>% mutate(pts = list(circle_pts(cu, cv))) %>% ungroup() %>%
+    tidyr::unnest(pts)
+
+  # shoulder lines and lane names at the end of contact; outside is toward the
+  # nearest sideline from the blocker's position
+  lanes <- last %>%
+    mutate(side = if_else(b_y >= cfg$field_center_y, 1, -1),
+           out_v = bv + side * cfg$shoulder_yards,
+           in_v = bv - side * cfg$shoulder_yards)
+  lane_lines <- lanes %>%
+    tidyr::pivot_longer(c(out_v, in_v), values_to = "lv") %>%
+    transmute(panel, u1 = bu - 1.5, u2 = bu + 1.5, lv)
+  lane_text <- lanes %>%
+    transmute(panel, u = bu + 2, side,
+              outside = bv + side * (cfg$shoulder_yards + 0.7),
+              head = bv,
+              inside = bv - side * (cfg$shoulder_yards + 0.7)) %>%
+    tidyr::pivot_longer(c(outside, head, inside), names_to = "lane_name",
+                        values_to = "lv") %>%
+    mutate(lane_name = recode(lane_name, head = "head-up"))
+
+  ggplot() +
+    geom_rect(data = stripes,
+              aes(xmin = xmin, xmax = xmax, ymin = -Inf, ymax = Inf, fill = band)) +
+    scale_fill_manual(values = c("0" = "#3b7a37", "1" = "#438a3f"),
+                      guide = "none") +
+    geom_vline(data = yard_lines, aes(xintercept = u, linewidth = heavy),
+               colour = "white", alpha = 0.55) +
+    geom_vline(data = filter(yard_lines, is_los), aes(xintercept = u),
+               colour = "#2c7fb8", linewidth = 1) +
+    scale_linewidth_manual(values = c("FALSE" = 0.2, "TRUE" = 0.5), guide = "none") +
+    geom_segment(data = hash_marks, aes(x = u, xend = u, y = v - 0.25, yend = v + 0.25),
+                 colour = "white", linewidth = 0.3) +
+    geom_hline(data = sidelines, aes(yintercept = v), colour = "white", linewidth = 1) +
+    geom_polygon(data = bodies, aes(px, py, group = id, linetype = who),
+                 fill = NA, colour = "black", linewidth = 0.3) +
+    geom_polygon(data = filter(bodies, who == "rusher"),
+                 aes(px, py, group = id), fill = "red", alpha = 0.35) +
+    geom_polygon(data = filter(bodies, who == "blocker"),
+                 aes(px, py, group = id), fill = "white", alpha = 0.5) +
+    scale_linetype_manual(values = c(rusher = "solid", blocker = "solid"),
+                          guide = "none") +
+    geom_segment(data = lane_lines, aes(x = u1, xend = u2, y = lv, yend = lv),
+                 colour = "black", linetype = "dashed", linewidth = 0.3) +
+    geom_text(data = lane_text, aes(u, lv, label = lane_name),
+              size = 1.8, colour = "black") +
+    geom_path(data = d, aes(bu, bv), colour = "black", linewidth = 0.9) +
+    geom_path(data = d, aes(ru, rv), colour = "grey20", linewidth = 0.2) +
+    geom_point(data = d, aes(ru, rv, colour = t), size = 0.8) +
+    scale_colour_gradient(low = "yellow", high = "red", guide = "none") +
+    facet_wrap(~ panel, ncol = 3) +
+    coord_fixed(xlim = field_view$u, ylim = field_view$v, expand = FALSE) +
+    labs(x = "Yards from the line of scrimmage (offense moves left to right)",
+         y = "Yards across the field") +
+    theme_bw(base_size = 7) +
+    theme(panel.grid = element_blank())
+}
+
+for (lb in c("outside_speed", "inside", "bull", "other")) {
+  pick <- relative %>% filter(label == lb) %>%
+    slice_sample(n = cfg$plots_per_label)
+  if (nrow(pick) == 0) next
+  cat("\n\n### ", gsub("_", " ", lb), "\n\n", sep = "")
+  print(field_plot(pick))
+}
+```
+
+## 8. Save
+
+```{r save}
+saveRDS(list(relative = relative, chosen = chosen,
+             config = cfg[c("contact_sec", "match_yards", "engage_yards",
+                            "shoulder_yards")]),
+        file.path(cfg$cache_dir, "blocker_labels.rds"))
+```
+
+```{r session}
+sessionInfo()
+```

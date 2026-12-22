@@ -1,0 +1,396 @@
+---
+title: "BDB 2027 Pass Rush, Step 2: Rush Paths and Rule-Based Classes"
+author: "Shane Faberman"
+output: pdf_document
+header-includes:
+  - \usepackage{longtable}
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE)
+```
+
+## Purpose
+
+Turn each edge rush snap into a handful of path measurements, then assign one of
+three target classes (**outside speed rush, inside, bull rush**) or an
+"other" class, using fixed geometric rules. There are no labels, so the rules
+are the definition. They describe how the rusher *moved*, not what he intended.
+
+Two rules keep this honest:
+
+- Thresholds are tuned by looking at paths and feature distributions only.
+  **Pressures are not looked at until `rules_locked` is set to TRUE** (section 9).
+- The rules, their order and the share of snaps in each class are reported in
+  full, including the "other" classes.
+
+Input: the cache written by step 1 (`snaps.rds`, `rush_tracking.rds`).
+
+## 0. Configuration
+
+```{r config}
+cfg <- list(
+  data_dir = "/Users/shanefaberman/Downloads/nfl-big-data-bowl-2027",
+  seed = 2027,
+  plot_snaps_per_class = 12,
+  # Set TRUE only after the rules below are final; this unlocks section 9
+  rules_locked = FALSE,
+  # TRUE adds candidate snaps (no get-off time) whose paths look like rushes
+  include_path_confirmed = FALSE
+)
+cfg$cache_dir <- file.path(cfg$data_dir, "cache_pass_rush")
+
+# Class rules, applied in the order listed in section 5. Distances in yards.
+rules <- list(
+  horizon_sec       = 2.0,   # all features are measured over snap to this time
+  field_center_y    = 53.33 / 2,
+  center_band       = 3.5,   # closer than this to center: inside/outside unclear
+  min_advance       = 1.0,   # less forward progress than this is not a rush
+  spin_degrees      = 270,   # net body rotation within one second
+  stunt_lateral_1s  = 3.0,   # lateral movement in the first second ...
+  stunt_advance_1s  = 0.8,   # ... with this little forward progress
+  outside_excursion = 2.5,   # most the rusher gets toward the sideline
+  inside_lateral    = 2.0,   # net movement toward center at the horizon
+  inside_max_out    = 1.5,   # but never more than this toward the sideline
+  bull_lateral      = 1.5,   # nearly straight (net lateral movement below this)
+  bull_speed_loss   = 0.20   # and loses this share of peak speed by the horizon
+)
+set.seed(cfg$seed)
+```
+
+```{r libraries}
+library(dplyr)
+library(tidyr)
+library(stringr)
+library(knitr)
+library(ggplot2)
+
+# keys, show_table, smooth3, angle_diff, add_orientation, orient_frames
+source("bdb27_pass_rush_helpers.R")
+```
+
+## 1. Load the cache from step 1
+
+```{r load}
+snap_file     <- file.path(cfg$cache_dir, "snaps.rds")
+tracking_file <- file.path(cfg$cache_dir, "rush_tracking.rds")
+if (!file.exists(snap_file) || !file.exists(tracking_file)) {
+  stop("Run step 1 (the audit) first; its cache is missing.")
+}
+
+snaps    <- readRDS(snap_file)
+cached   <- readRDS(tracking_file)
+stopifnot(is.list(cached), !is.data.frame(cached))
+
+snap_info <- bind_rows(mutate(snaps$rush, group = "rush"),
+                       mutate(snaps$candidates, group = "candidate"))
+stopifnot(!anyDuplicated(snap_info[keys]))
+
+# Tracking for exactly the snaps in the tables
+tracking <- semi_join(cached$tracking, snap_info, by = keys)
+
+snap_info %>% count(group) %>% show_table(caption = "Snaps loaded")
+```
+
+## 2. Orient every snap
+
+All plays are flipped so the offense moves toward larger `x`. Then:
+
+- `depth` = yards upfield into the backfield (negative before the snap, positive
+  once the rusher has gone past the line of scrimmage);
+- `toward_center` = lateral movement toward the middle of the field, measured
+  from where he lined up (so positive is "inside", negative is "outside").
+
+The middle of the field is used because the ball's own position is not
+available; rushers lined up near the middle are flagged where it matters.
+
+```{r orient}
+snap_info <- add_orientation(snap_info)
+
+frames <- orient_frames(tracking, snap_info) %>%
+  arrange(game_id, play_id, nfl_id, t) %>%
+  group_by(across(all_of(keys))) %>%
+  mutate(
+    start = which(t >= 0)[1],
+    y0 = y_o[start],
+    depth0 = depth[start],
+    # positive = toward the middle of the field from his starting point
+    toward_center = (y0 - y_o) * if_else(y0 >= rules$field_center_y, 1, -1)
+  ) %>%
+  ungroup()
+```
+
+## 3. Path features
+
+```{r features}
+#' One row of path measurements for one snap (frames sorted by time).
+path_features <- function(d, rules) {
+  h <- rules$horizon_sec
+  throw_t <- d$t[d$event %in% "pass_forward"][1]
+  sack_t  <- d$t[d$event %in% "qb_sack"][1]
+  rush_sec <- min(max(d$t, na.rm = TRUE), throw_t, sack_t, na.rm = TRUE)
+
+  base <- data.frame(game_id = d$game_id[1], play_id = d$play_id[1],
+                     nfl_id = d$nfl_id[1], rush_sec = rush_sec,
+                     depth0 = d$depth0[1], y_offset = abs(d$y0[1] - rules$field_center_y))
+  if (rush_sec < h) return(base)       # not enough time for a path
+
+  w <- d[!is.na(d$t) & d$t >= 0 & d$t <= h + 0.05, ]
+  if (nrow(w) < 10) return(base)
+
+  # speed around the snap: a rusher already moving at the snap has a head start
+  near_snap <- d$s[!is.na(d$t) & d$t >= -0.2 & d$t <= 0.1]
+  base$speed_at_snap <- if (length(near_snap) > 0) mean(near_snap) else NA_real_
+
+  at <- function(v, tt) stats::approx(w$t, v, xout = tt, rule = 2)$y
+  s_s <- smooth3(w$s)
+  rot <- c(0, cumsum(angle_diff(w$o)))
+  rot_later <- stats::approx(w$t, rot, xout = w$t + 1, rule = 1)$y
+  peak <- max(s_s)
+
+  cbind(base, data.frame(
+    advance_1s   = at(w$depth, 1) - w$depth[1],
+    advance_h    = at(w$depth, h) - w$depth[1],
+    lateral_1s   = at(w$toward_center, 1),
+    lateral_h    = at(w$toward_center, h),
+    max_out      = max(0, -min(w$toward_center)),   # most toward the sideline
+    peak_speed   = peak,
+    speed_1s     = at(s_s, 1),
+    speed_h      = at(s_s, h),
+    speed_loss   = if (peak > 0) (peak - at(s_s, h)) / peak else 0,
+    rot_1s       = suppressWarnings(max(abs(rot_later - rot), na.rm = TRUE)),
+    path_length  = sum(sqrt(diff(w$x_o)^2 + diff(w$y_o)^2))
+  ))
+}
+
+feature_list <- split(frames, paste(frames$game_id, frames$play_id, frames$nfl_id))
+features <- bind_rows(lapply(feature_list, path_features, rules = rules))
+features$rot_1s[!is.finite(features$rot_1s)] <- 0
+rm(feature_list)
+
+features <- features %>%
+  left_join(select(snap_info, all_of(keys), group, season, display_name,
+                   lined_up_position, player_get_off), by = keys)
+```
+
+## 4. Check the orientation
+
+If depth or direction were flipped the classes would be meaningless, so check
+first. Before the snap, rushers should be at or just behind the line of
+scrimmage (depth at or below zero); during the rush they should move upfield.
+
+```{r orientation-check}
+rushers <- filter(features, group == "rush", !is.na(advance_h))
+
+tibble(
+  check = c("median depth at the snap (expect about -1 to 0)",
+            "share starting more than 1 yard past the line (expect near 0)",
+            "median forward progress by the horizon (expect positive)",
+            "median distance from center at the snap (expect well above 0)"),
+  value = round(c(median(features$depth0, na.rm = TRUE),
+                  mean(features$depth0 > 1, na.rm = TRUE),
+                  median(rushers$advance_h),
+                  median(features$y_offset, na.rm = TRUE)), 2)
+) %>% show_table(caption = "Orientation checks")
+
+features %>%
+  filter(group == "rush") %>%
+  group_by(lined_up_position) %>%
+  summarise(snaps = n(), usable = sum(!is.na(advance_h)),
+            median_depth_at_snap = round(median(depth0, na.rm = TRUE), 2),
+            median_offset_from_center = round(median(y_offset, na.rm = TRUE), 1),
+            .groups = "drop") %>%
+  show_table(caption = "Alignment of rush snaps")
+```
+
+## 5. Classes
+
+Rules are applied in the order written; the first match wins. A snap that would be
+**inside** or **outside speed** but starts within `center_band` of the middle
+of the field is set aside as unclear, since "inside" has no meaning there.
+
+```{r classify}
+classify <- function(f, r) {
+  f %>%
+    mutate(
+      geometric = case_when(
+        is.na(advance_h) ~ "too_short",
+        # sideways first, then upfield: a loop or twist, not a drop into coverage
+        abs(lateral_1s) >= r$stunt_lateral_1s &
+          advance_1s <= r$stunt_advance_1s & advance_h >= 0 ~ "stunt_like",
+        advance_h < r$min_advance ~ "not_rushing",
+        rot_1s >= r$spin_degrees ~ "spin",
+        max_out >= r$outside_excursion ~ "outside_speed",
+        lateral_h >= r$inside_lateral & max_out < r$inside_max_out ~ "inside",
+        abs(lateral_h) < r$bull_lateral &
+          speed_loss >= r$bull_speed_loss ~ "bull",
+        TRUE ~ "unclear"
+      ),
+      centered = y_offset < r$center_band,
+      class = if_else(geometric %in% c("outside_speed", "inside") & centered,
+                      "unclear", geometric),
+      unclear_reason = case_when(
+        class != "unclear" ~ NA_character_,
+        geometric %in% c("outside_speed", "inside") ~ "starts near center",
+        abs(lateral_h) < r$bull_lateral ~ "straight, keeps its speed",
+        TRUE ~ "mixed lateral movement"
+      ),
+      rush_like = !class %in% c("too_short", "not_rushing")
+    )
+}
+
+features <- classify(features, rules)
+
+features %>%
+  filter(group == "rush") %>%
+  count(class) %>%
+  mutate(share = round(n / sum(n), 3)) %>%
+  arrange(desc(n)) %>%
+  show_table(caption = "Classes among rush snaps")
+
+features %>%
+  filter(group == "rush", class == "unclear") %>%
+  count(unclear_reason) %>%
+  show_table(caption = "What is inside 'unclear'")
+
+features %>%
+  filter(group == "rush", class %in% c("outside_speed", "inside", "bull")) %>%
+  count(lined_up_position, class) %>%
+  pivot_wider(names_from = class, values_from = n, values_fill = 0) %>%
+  show_table(caption = "Target classes by alignment")
+```
+
+### Do the classes behave sensibly?
+
+These are checks on the geometry, not on results: speed rushes should be fast
+and wide, bull rushes should lose speed, and so on.
+
+```{r class-profile}
+features %>%
+  filter(group == "rush", rush_like) %>%
+  group_by(class) %>%
+  summarise(
+    snaps = n(),
+    advance = round(median(advance_h), 1),
+    toward_center = round(median(lateral_h), 1),
+    most_toward_sideline = round(median(max_out), 1),
+    peak_speed = round(median(peak_speed), 1),
+    speed_loss = round(median(speed_loss), 2),
+    body_rotation = round(median(rot_1s)),
+    get_off_sec = round(median(player_get_off, na.rm = TRUE), 2),
+    .groups = "drop"
+  ) %>%
+  show_table(caption = "Typical path by class")
+```
+
+## 6. Do the left-out snaps look like rushes?
+
+Candidate snaps have no get-off time and no coverage assignment. If their paths
+look like rushes, dropping them removes stalled rushes and flatters success rates.
+
+```{r candidates}
+features %>%
+  group_by(group) %>%
+  summarise(
+    snaps = n(),
+    usable = sum(class != "too_short"),
+    share_rush_like = round(mean(rush_like[class != "too_short"]), 3),
+    median_advance = round(median(advance_h, na.rm = TRUE), 2),
+    median_peak_speed = round(median(peak_speed, na.rm = TRUE), 2),
+    .groups = "drop"
+  ) %>%
+  show_table(caption = "Rush snaps vs. candidate snaps")
+
+features %>%
+  filter(class != "too_short") %>%
+  count(group, class) %>%
+  group_by(group) %>%
+  mutate(share = round(n / sum(n), 3)) %>%
+  ungroup() %>%
+  select(-n) %>%
+  pivot_wider(names_from = group, values_from = share, values_fill = 0) %>%
+  show_table(caption = "Class mix, rush vs. candidate snaps")
+```
+
+If most candidates are `not_rushing`, the rule is fine. If a large share are
+rush-like, set `include_path_confirmed = TRUE` to add those snaps.
+
+```{r final-set}
+features <- features %>%
+  mutate(in_analysis = case_when(
+    group == "rush" ~ TRUE,
+    group == "candidate" & cfg$include_path_confirmed ~ rush_like,
+    TRUE ~ FALSE))
+
+features %>% count(group, in_analysis) %>% show_table(caption = "Snaps kept")
+```
+
+## 7. Paths to review
+
+Twelve random snaps per class. Check that each panel matches its label before
+changing any threshold. In the path plots, right is toward the sideline and up
+is toward the quarterback; the line of scrimmage is at depth 0.
+
+```{r review-plots, fig.width=8, fig.height=5.5, results='asis'}
+review_classes <- c("outside_speed", "inside", "bull", "spin", "stunt_like",
+                    "unclear")
+
+for (cl in review_classes) {
+  pick <- features %>%
+    filter(group == "rush", class == cl) %>%
+    slice_sample(n = cfg$plot_snaps_per_class)
+  if (nrow(pick) == 0) next
+
+  d <- frames %>%
+    semi_join(pick, by = keys) %>%
+    filter(t >= -0.5, t <= rules$horizon_sec) %>%
+    left_join(select(pick, all_of(keys), display_name), by = keys) %>%
+    mutate(panel = paste0(display_name, "\n", game_id, "-", play_id),
+           toward_sideline = -toward_center)
+
+  cat("\n\n### ", gsub("_", " ", cl), "\n\n", sep = "")
+  print(
+    ggplot(d, aes(toward_sideline, depth, colour = s)) +
+      geom_point(size = 0.7) +
+      geom_hline(yintercept = 0, linetype = "dashed", colour = "grey50") +
+      facet_wrap(~ panel, ncol = 4) +
+      coord_equal() +
+      scale_colour_viridis_c() +
+      labs(x = "Yards toward sideline", y = "Yards upfield", colour = "yd/s") +
+      theme_bw(base_size = 7)
+  )
+}
+```
+
+## 8. Save
+
+```{r save}
+saveRDS(list(features = features, rules = rules, snap_info = snap_info,
+             include_path_confirmed = cfg$include_path_confirmed),
+        file.path(cfg$cache_dir, "path_classes.rds"))
+```
+
+## 9. Pressure rates by class (locked until the rules are final)
+
+This section is skipped until `cfg$rules_locked` is TRUE, so that thresholds are
+never adjusted to make a result look better. Pressures that beat a block are the
+success measure; the unblocked pressures are removed from the counts.
+
+```{r outcomes, eval=isTRUE(cfg$rules_locked)}
+outcomes <- features %>%
+  filter(in_analysis, class %in% c("outside_speed", "inside", "bull")) %>%
+  left_join(select(snap_info, all_of(keys), pressure, blocked_pressure,
+                   unblocked_pressure), by = keys) %>%
+  filter(!(pressure & unblocked_pressure %in% 1))
+
+outcomes %>%
+  group_by(class) %>%
+  summarise(snaps = n(),
+            pressure_rate = round(mean(blocked_pressure), 3),
+            .groups = "drop") %>%
+  show_table(caption = "Pressure that beat a block, by class")
+```
+
+```{r session}
+sessionInfo()
+```

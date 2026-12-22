@@ -1,0 +1,387 @@
+---
+title: "BDB 2027 Pass Rush, Step 4: Combine Tracking Inventory"
+author: "Shane Faberman"
+output: pdf_document
+header-includes:
+  - \usepackage{longtable}
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE)
+```
+
+## Purpose
+
+Before choosing Combine features to predict the rush traits from step 3, find
+out what the Combine tracking actually contains for edge rushers:
+
+1. Which drills exist, and how many of our step 3 players did each?
+2. What does each drill look like, as recorded?
+3. Can the tracking be trusted? (Does a time computed from tracking match the
+   official 40-yard dash and 10-yard split?)
+4. Does a player repeat himself from one attempt to the next? This limits how
+   well any Combine measure can predict anything.
+5. Do the numbers drift between draft years?
+
+**Nothing here uses the game rush traits.** No Combine measure is compared with
+a game outcome, so the features can be chosen from this inventory without
+peeking at the results.
+
+## 0. Configuration
+
+```{r config}
+cfg <- list(
+  data_dir = "/Users/shanefaberman/Downloads/nfl-big-data-bowl-2027",
+  edge_positions = c("DE", "OLB"),
+  frame_sec = 0.1,
+  start_speed = 0.5,     # yd/s; the first frame at or above this starts an attempt
+  min_speed = 2.0,       # yd/s; heading is too noisy below this for turn measures
+  plots_per_drill = 6,
+  min_attempts_to_plot = 10,
+  min_pairs = 8,         # repeat attempts needed to report an attempt-to-attempt correlation
+  seed = 2027
+)
+cfg$cache_dir <- file.path(cfg$data_dir, "cache_pass_rush")
+set.seed(cfg$seed)
+```
+
+```{r libraries}
+library(dplyr)
+library(tidyr)
+library(stringr)
+library(knitr)
+library(ggplot2)
+
+source("bdb27_pass_rush_helpers.R")
+```
+
+## 1. Players
+
+The step 3 sample is the group whose game traits we can use: players with enough
+snaps for the split-half check.
+
+```{r players}
+players <- read_bdb("players.csv",
+                    c("nfl_id", "display_name", "nfl_position", "draft_year"))
+pool <- players %>% filter(nfl_position %in% cfg$edge_positions)
+
+traits_file <- file.path(cfg$cache_dir, "player_traits.rds")
+if (!file.exists(traits_file)) stop("Run step 3 first (player_traits.rds is missing).")
+step3 <- readRDS(traits_file)
+trait_ids <- step3$player_traits %>%
+  filter(snaps >= 2 * step3$config$min_half_snaps) %>%
+  pull(nfl_id)
+
+tibble(edge_players = nrow(pool), with_game_traits = length(trait_ids)) %>%
+  show_table(caption = "Players")
+```
+
+## 2. Read the Combine tracking
+
+```{r read}
+combine <- read_bdb(
+  "combine_tracking.csv",
+  c("draft_year", "event_id", "nfl_id", "entity_type", "time", "drill_type",
+    "drill_name", "attempt", "x", "y", "s", "dis", "dir")
+) %>%
+  filter(nfl_id %in% pool$nfl_id) %>%
+  mutate(time = as.POSIXct(time, format = "%Y-%m-%dT%H:%M:%OS", tz = "UTC"))
+
+player_rows <- combine %>% filter(entity_type == "PLAYER")
+ball_events <- combine %>% filter(entity_type == "BALL") %>% distinct(event_id) %>%
+  mutate(has_ball = TRUE)
+
+attempts <- player_rows %>%
+  distinct(nfl_id, event_id, drill_type, drill_name, attempt, draft_year) %>%
+  left_join(ball_events, by = "event_id") %>%
+  mutate(has_ball = coalesce(has_ball, FALSE),
+         in_traits = nfl_id %in% trait_ids)
+
+stopifnot(!anyDuplicated(attempts$event_id))
+```
+
+## 3. Which drills, and who did them
+
+```{r inventory}
+frames_per_attempt <- player_rows %>% count(event_id, name = "frames")
+
+attempts %>%
+  left_join(frames_per_attempt, by = "event_id") %>%
+  group_by(drill_type, drill_name) %>%
+  summarise(
+    attempts = n(),
+    players = n_distinct(nfl_id),
+    players_with_game_traits = n_distinct(nfl_id[in_traits]),
+    median_attempts_each = median(as.numeric(table(nfl_id))),
+    median_seconds = round(median(frames) * cfg$frame_sec, 1),
+    with_ball = sum(has_ball),
+    .groups = "drop") %>%
+  arrange(drill_type, desc(players_with_game_traits)) %>%
+  show_table(caption = "Combine tracking for edge players, by drill", longtable = TRUE)
+
+attempts %>%
+  count(drill_name, draft_year) %>%
+  pivot_wider(names_from = draft_year, values_from = n, values_fill = 0) %>%
+  show_table(caption = "Attempts by draft year (drill names can change over time)",
+             longtable = TRUE)
+```
+
+### Official Combine results available for the step 3 players
+
+```{r official}
+official <- read_bdb(
+  "combine_results.csv",
+  c("nfl_id", "draft_year", "combine_height", "combine_weight", "arm_length",
+    "forty", "ten_yd_split", "three_cone", "short_shuttle", "vertical",
+    "broad_jump", "bench_reps")
+) %>% filter(nfl_id %in% pool$nfl_id)
+
+official %>%
+  filter(nfl_id %in% trait_ids) %>%
+  summarise(across(-c(nfl_id, draft_year), ~ sum(!is.na(.x)))) %>%
+  pivot_longer(everything(), names_to = "measure", values_to = "players") %>%
+  mutate(of = length(trait_ids)) %>%
+  show_table(caption = "Step 3 players with each official measure")
+```
+
+## 4. What does each drill look like?
+
+Six random attempts per drill, relative to where the player started (yards), shown
+exactly as recorded and colored by speed. A thin red line is the ball when the
+drill has one.
+
+```{r drill-plots, fig.width=8.5, fig.height=5.5, results='asis'}
+plot_drills <- attempts %>% count(drill_type, drill_name) %>%
+  filter(n >= cfg$min_attempts_to_plot) %>% arrange(drill_type, drill_name)
+
+for (i in seq_len(nrow(plot_drills))) {
+  dn <- plot_drills$drill_name[i]; dt <- plot_drills$drill_type[i]
+  pick <- attempts %>% filter(drill_name == dn, drill_type == dt) %>%
+    slice_sample(n = cfg$plots_per_drill)
+
+  path <- combine %>%
+    semi_join(pick, by = "event_id") %>%
+    arrange(event_id, time) %>%
+    group_by(event_id) %>%
+    mutate(rx = x - first(x[entity_type == "PLAYER"]),
+           ry = y - first(y[entity_type == "PLAYER"])) %>%
+    ungroup() %>%
+    left_join(select(players, nfl_id, display_name), by = "nfl_id") %>%
+    mutate(panel = paste0(display_name, " ", draft_year, " #", attempt))
+  starts <- path %>% filter(entity_type == "PLAYER") %>%
+    group_by(panel) %>% slice_min(time, n = 1, with_ties = FALSE) %>% ungroup()
+
+  cat("\n\n### ", dt, ": ", dn, "\n\n", sep = "")
+  print(
+    ggplot() +
+      geom_path(data = filter(path, entity_type == "BALL"), aes(rx, ry),
+                colour = "red", linewidth = 0.3) +
+      geom_path(data = filter(path, entity_type == "PLAYER"), aes(rx, ry),
+                colour = "grey40", linewidth = 0.2) +
+      geom_point(data = filter(path, entity_type == "PLAYER"), aes(rx, ry, colour = s),
+                 size = 0.6) +
+      geom_point(data = starts, aes(rx, ry), shape = 4, size = 2) +
+      facet_wrap(~ panel, ncol = 3) +
+      coord_equal() +
+      scale_colour_viridis_c() +
+      labs(x = "Yards (field x, relative to start)", y = "Yards (field y, relative to start)",
+           colour = "yd/s") +
+      theme_bw(base_size = 7)
+  )
+}
+```
+
+## 5. Measures from each attempt
+
+The same generic measures for every drill. The clock starts at the first frame at
+or above `start_speed`.
+
+```{r attempt-features}
+attempt_features <- function(d, cfg) {
+  d <- d[order(d$time), ]
+  if (nrow(d) < 10) return(NULL)
+  s_s <- smooth3(d$s)
+  i0 <- which(s_s >= cfg$start_speed)[1]
+  if (is.na(i0)) return(NULL)
+  w <- d[i0:nrow(d), ]
+  s_w <- s_s[i0:nrow(d)]
+  tt <- as.numeric(difftime(w$time, w$time[1], units = "secs"))
+  # total distance covered: right for the curved drills
+  cum <- cumsum(c(0, sqrt(diff(w$x)^2 + diff(w$y)^2)))
+  # progress along the direction he ends up travelling, never decreasing: right
+  # for the 40-yard dash, which is a straight line in one direction
+  dirv <- c(w$x[nrow(w)] - w$x[1], w$y[nrow(w)] - w$y[1])
+  dirv <- dirv / sqrt(sum(dirv^2))
+  prog <- cummax((w$x - w$x[1]) * dirv[1] + (w$y - w$y[1]) * dirv[2])
+  is_forty <- identical(d$drill_type[1], "FORTY_YARD_DASH")
+  # value of v (time or speed) at the moment he has made `dist` yards of progress
+  at_progress <- function(v, dist) {
+    if (!is_forty || max(prog) < dist) return(NA_real_)
+    j <- which(prog >= dist)[1]
+    if (j == 1) return(v[1])
+    f <- (dist - prog[j - 1]) / (prog[j] - prog[j - 1])
+    v[j - 1] + f * (v[j] - v[j - 1])
+  }
+  # speed once he has covered a fixed amount of ground along his own path: unlike
+  # "speed after 1 second", it does not depend on when the clock started
+  speed_at_path <- function(dist) {
+    if (max(cum) < dist) return(NA_real_)
+    j <- which(cum >= dist)[1]
+    if (j == 1) return(s_w[1])
+    f <- (dist - cum[j - 1]) / (cum[j] - cum[j - 1])
+    s_w[j - 1] + f * (s_w[j] - s_w[j - 1])
+  }
+  acc <- c(NA, diff(s_w)) / cfg$frame_sec
+  turn <- c(0, angle_diff(w$dir))
+  rate <- smooth3(abs(turn)) / cfg$frame_sec * pi / 180
+  moving <- !is.na(s_w * rate) & s_w >= cfg$min_speed
+  t10 <- at_progress(tt, 10); t30 <- at_progress(tt, 30)
+  data.frame(
+    event_id = d$event_id[1],
+    clip_sec = max(tt), path_len = max(cum),
+    net_disp = sqrt((w$x[nrow(w)] - w$x[1])^2 + (w$y[nrow(w)] - w$y[1])^2),
+    max_speed = max(s_w), t_max_speed = tt[which.max(s_w)],
+    speed_1s = stats::approx(tt, s_w, xout = 1, rule = 2)$y,
+    peak_accel = suppressWarnings(max(acc, na.rm = TRUE)),
+    peak_decel = suppressWarnings(min(acc, na.rm = TRUE)),
+    peak_lat_acc = if (any(moving)) max((s_w * rate)[moving]) else NA_real_,
+    turn_deg = if (any(moving)) sum(abs(turn)[moving], na.rm = TRUE) else NA_real_,
+    # 40-yard dash only (NA for every other drill). The 10-to-30 yard time and
+    # the speeds at fixed distances do not depend on when the clock started.
+    t_10 = t10, t_20 = at_progress(tt, 20), t_30 = t30, t_40 = at_progress(tt, 40),
+    t_10_to_30 = t30 - t10,
+    speed_at_10 = at_progress(s_w, 10), speed_at_20 = at_progress(s_w, 20),
+    speed_at_30 = at_progress(s_w, 30),
+    # every drill: speed after 5, 10 and 15 yards of path
+    pspeed_5 = speed_at_path(5), pspeed_10 = speed_at_path(10),
+    pspeed_15 = speed_at_path(15)
+  )
+}
+
+rows_by_attempt <- split(player_rows, player_rows$event_id)
+attempt_metrics <- bind_rows(lapply(rows_by_attempt, attempt_features, cfg = cfg)) %>%
+  inner_join(attempts, by = "event_id")
+rm(rows_by_attempt)
+measures <- c("clip_sec", "path_len", "net_disp", "max_speed", "speed_1s",
+              "peak_accel", "peak_decel", "peak_lat_acc", "turn_deg",
+              "t_10", "t_20", "t_30", "t_40", "t_10_to_30",
+              "speed_at_10", "speed_at_20", "speed_at_30",
+              "pspeed_5", "pspeed_10", "pspeed_15")
+
+attempt_metrics %>%
+  group_by(drill_name) %>%
+  summarise(attempts = n(),
+            across(c(clip_sec, path_len, max_speed, peak_accel, peak_decel,
+                     peak_lat_acc),
+                   ~ round(median(.x, na.rm = TRUE), 1)),
+            .groups = "drop") %>%
+  show_table(caption = "Typical attempt, by drill (medians)", longtable = TRUE)
+```
+
+## 6. Can the tracking be trusted? The 40-yard dash and 10-yard split
+
+Each player's fastest tracked 40-yard dash against his official time. The clock
+here starts when speed first reaches `start_speed`, so tracking times are expected
+to run a little under the official ones; what matters is that the two agree
+closely and the gap does not change by year.
+
+```{r forty-check}
+fastest <- attempt_metrics %>%
+  filter(drill_type == "FORTY_YARD_DASH") %>%
+  group_by(nfl_id) %>%
+  slice_min(t_40, n = 1, with_ties = FALSE) %>%
+  ungroup() %>%
+  select(nfl_id, draft_year, t_10, t_40, max_speed) %>%
+  left_join(select(official, nfl_id, forty, ten_yd_split), by = "nfl_id")
+
+agreement <- function(track, official_time) {
+  ok <- !is.na(track) & !is.na(official_time)
+  tibble(players = sum(ok),
+         correlation = round(cor(track[ok], official_time[ok]), 2),
+         mean_gap = round(mean(track[ok] - official_time[ok]), 3),
+         sd_gap = round(sd(track[ok] - official_time[ok]), 3))
+}
+
+bind_rows(
+  agreement(fastest$t_40, fastest$forty) %>% mutate(measure = "40-yard time"),
+  agreement(fastest$t_10, fastest$ten_yd_split) %>% mutate(measure = "10-yard split")
+) %>% select(measure, everything()) %>%
+  show_table(caption = "Tracking vs. official times")
+
+fastest %>%
+  group_by(draft_year) %>%
+  summarise(players = n(),
+            mean_gap_40 = round(mean(t_40 - forty, na.rm = TRUE), 3),
+            mean_gap_10 = round(mean(t_10 - ten_yd_split, na.rm = TRUE), 3),
+            median_top_speed = round(median(max_speed), 2), .groups = "drop") %>%
+  show_table(caption = "Gap by draft year (a jump suggests a calibration change)")
+```
+
+## 7. Does a player repeat himself from one attempt to the next?
+
+For players with at least two attempts at a drill, the correlation between his
+first and second attempt on each measure. This caps how well the measure can
+predict anything: a measure that does not repeat at the Combine cannot predict a
+game trait.
+
+```{r repeat}
+first_two <- function(df, measure) {
+  df %>%
+    filter(!is.na(.data[[measure]])) %>%
+    arrange(nfl_id, attempt) %>%
+    group_by(nfl_id) %>%
+    filter(n() >= 2) %>%
+    summarise(a1 = .data[[measure]][1], a2 = .data[[measure]][2], .groups = "drop")
+}
+
+reliability <- bind_rows(lapply(split(attempt_metrics, attempt_metrics$drill_name),
+  function(df) {
+    bind_rows(lapply(measures, function(m) {
+      p <- first_two(df, m)
+      tibble(drill_name = df$drill_name[1], measure = m, pairs = nrow(p),
+             r = if (nrow(p) >= cfg$min_pairs && sd(p$a1) > 0 && sd(p$a2) > 0)
+               round(cor(p$a1, p$a2), 2) else NA_real_)
+    }))
+  }))
+
+reliability %>%
+  filter(!is.na(r)) %>%
+  arrange(desc(r)) %>%
+  show_table(caption = "Attempt-to-attempt correlation (drills and measures with enough repeats)",
+             longtable = TRUE)
+
+attempt_metrics %>%
+  count(drill_name, nfl_id) %>%
+  group_by(drill_name) %>%
+  summarise(players = n(), with_two_or_more = sum(n >= 2), .groups = "drop") %>%
+  show_table(caption = "Players with repeat attempts, by drill", longtable = TRUE)
+```
+
+## 8. Do the numbers drift between draft years?
+
+Median top speed in each drill by year. Similar values across years are what we
+want; a clear step in one year would need correcting before any modeling.
+
+```{r drift}
+attempt_metrics %>%
+  group_by(drill_name, draft_year) %>%
+  summarise(attempts = n(), median_top_speed = round(median(max_speed), 2),
+            .groups = "drop") %>%
+  filter(attempts >= 5) %>%
+  select(-attempts) %>%
+  pivot_wider(names_from = draft_year, values_from = median_top_speed) %>%
+  show_table(caption = "Median top speed by drill and draft year", longtable = TRUE)
+```
+
+## 9. Save
+
+```{r save}
+saveRDS(list(attempt_metrics = attempt_metrics, attempts = attempts,
+             reliability = reliability, official = official,
+             trait_ids = trait_ids, measures = measures),
+        file.path(cfg$cache_dir, "combine_inventory.rds"))
+```
+
+```{r session}
+sessionInfo()
+```

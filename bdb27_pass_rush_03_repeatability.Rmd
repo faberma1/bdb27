@@ -1,0 +1,413 @@
+---
+title: "BDB 2027 Pass Rush, Step 3: Which Rush Traits Belong to the Player?"
+author: "Shane Faberman"
+output: pdf_document
+header-includes:
+  - \usepackage{longtable}
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE)
+```
+
+## Purpose
+
+Rush-style classes turned out to be hard to separate, so the response variable
+should be a **continuous trait** that is a stable property of the rusher. A trait
+is only useful if the same player shows it from game to game. This notebook
+checks that for every usable edge rush snap (no blocker needed), before any
+Combine data is involved.
+
+For each candidate trait it asks three questions:
+
+1. **Split-half repeatability.** Split each player's games into two random
+   halves. Does his average in one half predict his average in the other?
+2. **Variance share.** How much of the snap-to-snap variation belongs to the
+   player (as opposed to the game or the snap itself)?
+3. **Team.** How much of that survives after removing each team's average? A
+   rookie rusher's traits are partly his scheme, and tracking cannot fully tell
+   them apart, so the answer with team removed is a stress test, not the truth.
+
+**The decision rule is fixed before looking:** a trait is a candidate response if
+its median split-half correlation is at least `min_r` and the player share of
+variance is significant (`max_p`). Both are set in the configuration below.
+
+Input: the caches from steps 1 and 2. Nothing here uses Combine data.
+
+## 0. Configuration
+
+```{r config}
+cfg <- list(
+  data_dir = "/Users/shanefaberman/Downloads/nfl-big-data-bowl-2027",
+  alignments = "EDGE",     # edge-aligned rush snaps only
+  min_half_snaps = 20,     # a player needs this many snaps in each half
+  n_split = 200,           # random game splits
+  min_r = 0.4,             # candidate: median split-half correlation at least this
+  max_p = 0.05,            # candidate: player variance share significant at this level
+  min_speed = 2.0,         # yd/s; heading is too noisy below this when measuring bend
+  max_snap_speed = 1.0,    # yd/s; "still at the snap" for the robustness check
+  frame_sec = 0.1,
+  seed = 2027
+)
+cfg$cache_dir <- file.path(cfg$data_dir, "cache_pass_rush")
+set.seed(cfg$seed)
+```
+
+```{r libraries}
+library(dplyr)
+library(tidyr)
+library(stringr)
+library(knitr)
+library(ggplot2)
+
+source("bdb27_pass_rush_helpers.R")
+```
+
+## 1. Load the snaps
+
+```{r load}
+for (f in c("rush_tracking.rds", "path_classes.rds")) {
+  if (!file.exists(file.path(cfg$cache_dir, f))) {
+    stop("Missing ", f, ". Run steps 1 and 2 first.")
+  }
+}
+
+paths  <- readRDS(file.path(cfg$cache_dir, "path_classes.rds"))
+cached <- readRDS(file.path(cfg$cache_dir, "rush_tracking.rds"))
+rules  <- paths$rules
+
+if (!"speed_at_snap" %in% names(paths$features)) {
+  stop("Rerun step 2: it now saves speed_at_snap, which this notebook needs.")
+}
+
+context <- paths$snap_info %>%
+  filter(group == "rush") %>%
+  select(all_of(keys), team_abbr, down, yards_to_go, quarter)
+
+snaps <- paths$features %>%
+  filter(group == "rush", in_analysis, class != "too_short",
+         lined_up_position %in% cfg$alignments) %>%
+  left_join(context, by = keys) %>%
+  mutate(
+    displacement = sqrt(advance_h^2 + lateral_h^2),
+    straightness = if_else(path_length > 0, displacement / path_length, NA_real_),
+    down = factor(down),
+    yards_to_go = pmin(yards_to_go, 15),
+    season = factor(season)
+  ) %>%
+  rename(get_off_sec = player_get_off)
+
+stopifnot(!anyDuplicated(snaps[keys]))
+```
+
+## 2. Bend, from the tracking
+
+Bend is the peak **lateral acceleration** (speed times how fast the running
+direction changes) while the rusher is moving, plus the total heading change. A
+rusher who bends the arc hard has high values; one who runs straight has low
+ones. Directions are not trusted below `min_speed`.
+
+```{r bend}
+bend_one <- function(d, h, cfg) {
+  w <- d[!is.na(d$t) & d$t >= 0 & d$t <= h, ]
+  if (nrow(w) < 10) return(NULL)
+  s_s <- smooth3(w$s)
+  turn <- c(0, angle_diff(w$dir))                       # degrees per frame
+  rate <- smooth3(abs(turn)) / cfg$frame_sec * pi / 180  # radians per second
+  moving <- !is.na(s_s * rate) & s_s >= cfg$min_speed
+  data.frame(
+    game_id = d$game_id[1], play_id = d$play_id[1], nfl_id = d$nfl_id[1],
+    peak_lat_acc = if (any(moving)) max((s_s * rate)[moving]) else NA_real_,
+    turn_deg = if (any(moving)) sum(abs(turn)[moving], na.rm = TRUE) else NA_real_
+  )
+}
+
+frames <- cached$tracking %>% semi_join(snaps, by = keys) %>%
+  arrange(game_id, play_id, nfl_id, t)
+bend <- bind_rows(lapply(
+  split(frames, paste(frames$game_id, frames$play_id, frames$nfl_id)),
+  bend_one, h = rules$horizon_sec, cfg = cfg))
+rm(frames)
+
+snaps <- snaps %>% left_join(bend, by = keys)
+
+# Lateral acceleration rises with speed, so a fast rusher looks like a bender.
+# These two versions remove that: the turn rate itself, and the bend left over
+# after accounting for the rusher's own speed.
+snaps <- snaps %>%
+  mutate(turn_rate = if_else(peak_speed > 0, peak_lat_acc / peak_speed, NA_real_))
+snaps$bend_given_speed <- unname(resid(
+  lm(peak_lat_acc ~ peak_speed, data = snaps, na.action = na.exclude)))
+```
+
+## 3. Sample
+
+```{r sample}
+tibble(rush_snaps = nrow(snaps), players = n_distinct(snaps$nfl_id),
+       games = n_distinct(snaps$game_id)) %>%
+  show_table(caption = "Analysis sample (edge-aligned rush snaps)")
+
+per_player <- snaps %>% count(nfl_id, name = "snaps")
+tibble(min_snaps = c(40, 50, 100, 150, 200),
+       players = sapply(c(40, 50, 100, 150, 200),
+                        function(k) sum(per_player$snaps >= k))) %>%
+  show_table(caption = "Players with at least this many snaps")
+
+snaps %>% count(season) %>% show_table(caption = "Snaps by season")
+
+# With team removed, a team with a single rusher loses almost all of his signal
+snaps %>% distinct(team_abbr, nfl_id) %>% count(team_abbr, name = "rushers") %>%
+  count(rushers, name = "teams") %>%
+  show_table(caption = "Teams by number of rushers in the sample")
+```
+
+## 4. Candidate traits
+
+```{r traits}
+traits <- c(
+  get_off_sec  = "Get-off time (s)",
+  speed_1s     = "Speed at 1 s (yd/s)",
+  peak_speed   = "Peak speed in first 2 s (yd/s)",
+  advance_h    = "Yards upfield by 2 s",
+  max_out      = "Widest arc toward sideline (yds)",
+  lateral_h    = "Net movement toward center by 2 s (yds)",
+  speed_loss   = "Share of peak speed lost by 2 s",
+  straightness = "Straightness (displacement / path length)",
+  peak_lat_acc = "Bend: peak lateral acceleration",
+  turn_deg     = "Total heading change while moving (deg)",
+  turn_rate    = "Turn rate (lateral acceleration / peak speed)",
+  bend_given_speed = "Bend beyond what his speed explains"
+)
+stopifnot(all(names(traits) %in% names(snaps)))
+
+snaps %>%
+  summarise(across(all_of(names(traits)),
+                   list(mean = ~ mean(.x, na.rm = TRUE), sd = ~ sd(.x, na.rm = TRUE),
+                        missing = ~ mean(is.na(.x))))) %>%
+  pivot_longer(everything(), names_to = c("trait", "stat"),
+               names_pattern = "(.*)_(mean|sd|missing)") %>%
+  pivot_wider(names_from = stat, values_from = value) %>%
+  mutate(across(where(is.numeric), ~ round(.x, 2)),
+         trait = unname(traits[trait])) %>%
+  show_table(caption = "Raw snap-level traits")
+```
+
+## 5. Remove alignment and situation, so differences belong to the player
+
+Each trait is adjusted for where he lined up (distance from the middle of the
+field, depth off the line), down, distance to go and season. A second version
+also removes each team's average.
+
+```{r adjust}
+adjust <- function(d, trait, with_team) {
+  controls <- c("y_offset", "depth0", "down", "yards_to_go", "season")
+  if (with_team) controls <- c(controls, "team_abbr")
+  # a control with a single level cannot be fitted
+  controls <- controls[sapply(controls, function(v) n_distinct(d[[v]], na.rm = TRUE) > 1)]
+  fit <- lm(reformulate(controls, trait), data = d, na.action = na.exclude)
+  unname(resid(fit))
+}
+
+# Rushers already moving at the snap have a head start, which flatters the speed
+# traits. The third version repeats the adjustment on snaps that began still.
+still <- !is.na(snaps$speed_at_snap) & snaps$speed_at_snap <= cfg$max_snap_speed
+tibble(rush_snaps = nrow(snaps), moving_at_snap = sum(!still),
+       share_moving = round(mean(!still), 3),
+       median_speed_at_snap = round(median(snaps$speed_at_snap, na.rm = TRUE), 2)) %>%
+  show_table(caption = "Snaps where the rusher was already moving")
+
+for (tr in names(traits)) {
+  snaps[[paste0(tr, "__sit")]]  <- adjust(snaps, tr, with_team = FALSE)
+  snaps[[paste0(tr, "__team")]] <- adjust(snaps, tr, with_team = TRUE)
+  res_still <- rep(NA_real_, nrow(snaps))
+  res_still[still] <- adjust(snaps[still, ], tr, with_team = FALSE)
+  snaps[[paste0(tr, "__still")]] <- res_still
+}
+```
+
+## 6. Repeatability
+
+```{r repeatability-functions}
+#' Split each player's games into random halves, average each half, correlate.
+split_half <- function(d, col, n_split, min_half) {
+  d <- d %>% filter(!is.na(.data[[col]])) %>%
+    transmute(nfl_id, game_id, x = .data[[col]])
+  games <- distinct(d, nfl_id, game_id)
+  runs <- replicate(n_split, {
+    halves <- games %>%
+      group_by(nfl_id) %>%
+      mutate(half = factor(sample(rep(c("a", "b"), length.out = n())),
+                           levels = c("a", "b"))) %>%
+      ungroup()
+    pm <- d %>%
+      inner_join(halves, by = c("nfl_id", "game_id")) %>%
+      group_by(nfl_id, half) %>%
+      summarise(m = mean(x), n = n(), .groups = "drop") %>%
+      filter(n >= min_half) %>%
+      pivot_wider(id_cols = nfl_id, names_from = half, values_from = m,
+                  names_expand = TRUE) %>%
+      filter(!is.na(a), !is.na(b))
+    if (nrow(pm) < 8) c(NA_real_, nrow(pm)) else c(cor(pm$a, pm$b), nrow(pm))
+  })
+  data.frame(r_median = median(runs[1, ], na.rm = TRUE),
+             r_low = unname(quantile(runs[1, ], 0.05, na.rm = TRUE)),
+             r_high = unname(quantile(runs[1, ], 0.95, na.rm = TRUE)),
+             players = median(runs[2, ]))
+}
+
+#' Share of variance that belongs to the player and to the game, and a test of
+#' whether the player share is above zero.
+variance_share <- function(d, col) {
+  d <- d %>% filter(!is.na(.data[[col]])) %>%
+    transmute(nfl_id, game_id, x = .data[[col]])
+  full <- lme4::lmer(x ~ 1 + (1 | nfl_id) + (1 | game_id), data = d, REML = FALSE)
+  no_player <- lme4::lmer(x ~ 1 + (1 | game_id), data = d, REML = FALSE)
+  vc <- as.data.frame(lme4::VarCorr(full))
+  v <- setNames(vc$vcov, vc$grp)
+  lr <- max(0, as.numeric(2 * (logLik(full) - logLik(no_player))))
+  list(
+    summary = data.frame(icc_player = v[["nfl_id"]] / sum(v),
+                         icc_game = v[["game_id"]] / sum(v),
+                         lr_p = 0.5 * pchisq(lr, 1, lower.tail = FALSE)),
+    blups = data.frame(nfl_id = as.integer(rownames(lme4::ranef(full)$nfl_id)),
+                       blup = lme4::ranef(full)$nfl_id[[1]])
+  )
+}
+```
+
+```{r repeatability}
+grid <- expand.grid(trait = names(traits), adjusted = c("sit", "team", "still"),
+                    stringsAsFactors = FALSE)
+
+results <- vector("list", nrow(grid))
+blups <- list()
+for (i in seq_len(nrow(grid))) {
+  col <- paste0(grid$trait[i], "__", grid$adjusted[i])
+  sh <- split_half(snaps, col, cfg$n_split, cfg$min_half_snaps)
+  vs <- variance_share(snaps, col)
+  results[[i]] <- cbind(grid[i, ], sh, vs$summary)
+  blups[[i]] <- cbind(grid[i, ], vs$blups)
+}
+results <- bind_rows(results) %>%
+  mutate(
+    full_length_reliability = 2 * r_median / (1 + r_median),   # Spearman-Brown
+    candidate = r_median >= cfg$min_r & lr_p < cfg$max_p,
+    adjusted = recode(adjusted, sit = "alignment + situation",
+                      team = "... + team removed",
+                      still = "... only snaps that began still")
+  )
+
+results %>%
+  mutate(trait = unname(traits[trait])) %>%
+  transmute(
+    trait, adjusted, players = players,
+    split_half_r = round(r_median, 2),
+    r_5th = round(r_low, 2), r_95th = round(r_high, 2),
+    reliability = round(full_length_reliability, 2),
+    player_share = round(icc_player, 3), game_share = round(icc_game, 3),
+    p = signif(lr_p, 2), candidate
+  ) %>%
+  arrange(adjusted, desc(split_half_r)) %>%
+  show_table(caption = "Do traits repeat for the same player?", longtable = TRUE)
+```
+
+How big a correlation can this many players detect? With the players listed
+above, a split-half correlation needs to be at least this large to stand out from
+chance (80% power, 5% level):
+
+```{r power}
+n_players <- round(median(results$players, na.rm = TRUE))
+tibble(players = n_players,
+       smallest_detectable_r = round(tanh(2.8 / sqrt(max(n_players - 3, 1))), 2)) %>%
+  show_table()
+```
+
+### What the repeatable traits look like
+
+One random split per trait. Points near the diagonal are players who looked the
+same in both halves.
+
+```{r scatter, fig.width=8, fig.height=6}
+one_split <- function(col) {
+  d <- snaps %>% filter(!is.na(.data[[col]])) %>%
+    transmute(nfl_id, game_id, x = .data[[col]])
+  games <- distinct(d, nfl_id, game_id) %>%
+    group_by(nfl_id) %>%
+    mutate(half = factor(sample(rep(c("a", "b"), length.out = n())),
+                         levels = c("a", "b"))) %>% ungroup()
+  d %>% inner_join(games, by = c("nfl_id", "game_id")) %>%
+    group_by(nfl_id, half) %>%
+    summarise(m = mean(x), n = n(), .groups = "drop") %>%
+    filter(n >= cfg$min_half_snaps) %>%
+    pivot_wider(id_cols = nfl_id, names_from = half, values_from = m,
+                names_expand = TRUE) %>%
+    filter(!is.na(a), !is.na(b))
+}
+
+scatter <- bind_rows(lapply(names(traits), function(tr) {
+  one_split(paste0(tr, "__sit")) %>% mutate(trait = traits[[tr]])
+})) %>%
+  group_by(trait) %>%
+  mutate(label = paste0(trait, "\nr = ", round(cor(a, b), 2))) %>%
+  ungroup()
+
+ggplot(scatter, aes(a, b)) +
+  geom_abline(linetype = "dashed", colour = "grey60") +
+  geom_point(size = 1.2, alpha = 0.8) +
+  facet_wrap(~ label, scales = "free", ncol = 4) +
+  labs(x = "Player average, first half of his games",
+       y = "Player average, second half") +
+  theme_bw(base_size = 7)
+```
+
+### Are the traits distinct, or the same thing?
+
+Correlation between players' overall averages (alignment and situation removed).
+
+```{r trait-correlations}
+player_means <- snaps %>%
+  group_by(nfl_id) %>%
+  filter(n() >= 2 * cfg$min_half_snaps) %>%
+  summarise(across(paste0(names(traits), "__sit"), ~ mean(.x, na.rm = TRUE)),
+            .groups = "drop")
+names(player_means) <- sub("__sit$", "", names(player_means))
+
+cor(player_means[names(traits)], use = "pairwise.complete.obs") %>%
+  round(2) %>%
+  as.data.frame() %>%
+  tibble::rownames_to_column("trait") %>%
+  show_table(caption = "Correlation between player-level trait averages")
+```
+
+## 7. Save player-level traits for the Combine link
+
+Each player's adjusted average, his number of snaps, and a shrunken estimate
+(a random-intercept prediction that pulls players with few snaps toward the
+average).
+
+```{r save}
+player_traits <- bind_rows(blups) %>%
+  filter(adjusted == "sit") %>%
+  select(trait, nfl_id, blup) %>%
+  pivot_wider(names_from = trait, values_from = blup, names_prefix = "blup_") %>%
+  left_join(
+    snaps %>% group_by(nfl_id, display_name) %>%
+      summarise(snaps = n(), seasons = n_distinct(season),
+                across(paste0(names(traits), "__sit"), ~ mean(.x, na.rm = TRUE)),
+                .groups = "drop") %>%
+      rename_with(~ paste0(sub("__sit$", "", .x), "_mean"), ends_with("__sit")),
+    by = "nfl_id")
+
+saveRDS(list(player_traits = player_traits, repeatability = results,
+             traits = traits, config = cfg[c("alignments", "min_half_snaps",
+                                              "min_r", "max_p")]),
+        file.path(cfg$cache_dir, "player_traits.rds"))
+
+results %>% filter(adjusted == "alignment + situation", candidate) %>%
+  transmute(candidate_traits = unname(traits[trait])) %>%
+  show_table(caption = "Candidate response variables under the preset rule")
+```
+
+```{r session}
+sessionInfo()
+```

@@ -1,0 +1,478 @@
+---
+title: "BDB 2027 Pass Rush, Step 1: Data Audit"
+author: "Shane Faberman"
+output: pdf_document
+header-includes:
+  - \usepackage{longtable}
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE)
+```
+
+## Purpose
+
+Before building anything, answer five questions:
+
+1. Who are the edge rushers (DE and OLB) in the rookie cohort?
+2. Which snaps are pass rushes, and how many does each player have?
+3. Which of those players have Combine tracking for the drills we'd use?
+4. Is the game tracking usable (snap and throw tags, body orientation, frame gaps)?
+5. Is the sample large enough to continue? (The gate is at the bottom.)
+
+Success is measured by pressures. Pressures with no block (`unblocked_pressure`)
+are not wins for a rush move and are separated in section 2.
+
+Nothing here fits a model. Rush snaps and their tracking are cached for step 2.
+
+## 0. Configuration
+
+All choices live in one place. Change them here, not further down.
+
+```{r config}
+cfg <- list(
+  data_dir       = "/Users/shanefaberman/Downloads/nfl-big-data-bowl-2027",
+  edge_positions = c("DE", "OLB"),
+  seasons        = 2023:2025,
+  snap_bins      = c(50, 100, 150, 200),  # thresholds for the sample-size tables
+  gate_snaps     = 50,                   # rush snaps a player needs
+  gate_players   = 30,                    # players needed to continue
+  # Combine tracking a player must have (flags are built in section 3)
+  combine_required = c("track_dl"),
+  min_throw_sec  = 2.0,                   # shorter plays cannot show a rush path
+  rebuild_cache  = FALSE
+)
+cfg$cache_dir <- file.path(cfg$data_dir, "cache_pass_rush")
+dir.create(cfg$cache_dir, showWarnings = FALSE)
+
+# Rush snaps: NGS recorded a get-off time and the player has no real coverage
+# assignment. Section 2 checks this rule, including which snaps it leaves out.
+is_rush_snap <- function(df) {
+  !is.na(df$player_get_off) &
+    (is.na(df$coverage_assignment_at_snap) |
+       df$coverage_assignment_at_snap == "NO_ASSIGNMENT")
+}
+
+# A pressure is any snap where the defender is credited with generating one.
+# Sacks are deliberately not used as the success measure.
+is_pressure <- function(df) !is.na(df$time_to_pressure)
+```
+
+```{r libraries}
+library(dplyr)
+library(tidyr)
+library(stringr)
+library(knitr)
+library(ggplot2)
+
+#' Read part of a competition CSV; warns if a requested column is absent.
+read_bdb <- function(file, cols = NULL) {
+  path <- file.path(cfg$data_dir, file)
+  available <- names(data.table::fread(path, nrows = 0))
+  if (!is.null(cols)) {
+    missing <- setdiff(cols, available)
+    if (length(missing) > 0) {
+      warning(file, ": missing columns: ", paste(missing, collapse = ", "))
+    }
+    cols <- intersect(cols, available)
+  }
+  df <- data.table::fread(path, select = cols,
+                          na.strings = c("", "NA", "null"),
+                          data.table = FALSE, showProgress = FALSE)
+  # fread keeps quoted empty strings (""), so turn every blank into NA
+  df[] <- lapply(df, function(x) if (is.character(x)) replace(x, x == "", NA) else x)
+  df
+}
+
+#' kable that is safe for PDF output (strips non-ASCII characters).
+show_table <- function(df, ...) {
+  df <- df %>% mutate(across(where(is.character),
+                             ~ iconv(.x, "UTF-8", "ASCII", sub = "")))
+  kable(df, ...)
+}
+
+keys <- c("game_id", "play_id", "nfl_id")
+```
+
+## 1. Edge rusher pool
+
+```{r pool}
+players <- read_bdb("players.csv",
+                    c("nfl_id", "display_name", "nfl_position", "draft_year"))
+
+pool <- players %>% filter(nfl_position %in% cfg$edge_positions)
+
+pool %>%
+  count(nfl_position, draft_year) %>%
+  pivot_wider(names_from = draft_year, values_from = n, values_fill = 0) %>%
+  show_table(caption = "Edge rushers in the cohort")
+```
+
+## 2. Pass plays and rush snaps
+
+```{r load-plays}
+games <- read_bdb("games.csv", c("game_id", "season", "season_type")) %>%
+  filter(season_type == "REG", season %in% cfg$seasons) %>%
+  select(game_id, season)
+
+play_cols <- c(
+  keys, "team_abbr", "lined_up_position", "quarter", "down", "yards_to_go",
+  "pass_result", "play_nullified_by_penalty", "blitzing", "player_get_off",
+  "sack", "time_to_pressure", "time_to_qb_hurry", "quick_pressure",
+  "unblocked_pressure",
+  "coverage_assignment", "coverage_assignment_at_snap",
+  # line of scrimmage and play direction, used to orient the paths in step 2
+  "possession_team", "yardline_side", "yardline_number", "play_direction"
+)
+
+edge_snaps <- read_bdb("player_play.csv", play_cols) %>%
+  semi_join(pool, by = "nfl_id") %>%
+  inner_join(games, by = "game_id") %>%
+  inner_join(select(pool, nfl_id, display_name, nfl_position, draft_year),
+             by = "nfl_id")
+
+# Pass plays only: a pass result must be one of the listed codes. Run plays have
+# no pass result, and a blank must never be mistaken for one.
+pass_codes <- c("C", "I", "S", "IN", "R")
+
+edge_snaps %>%
+  count(pass_result = coalesce(pass_result, "(none: not a pass play)")) %>%
+  show_table(caption = "Pass result codes among edge snaps")
+
+edge_plays <- edge_snaps %>%
+  filter(pass_result %in% pass_codes,
+         is.na(play_nullified_by_penalty) | play_nullified_by_penalty != "Y")
+```
+
+The rush rule is `player_get_off` present. These tables check that it
+separates rushers from players in coverage. Edge players with a get-off time
+should have almost no coverage assignment.
+
+```{r rush-rule-check}
+edge_plays %>%
+  mutate(has_get_off = !is.na(player_get_off),
+         assignment = coalesce(coverage_assignment_at_snap, "(none)")) %>%
+  count(has_get_off, assignment) %>%
+  arrange(desc(n)) %>%
+  head(15) %>%
+  show_table(caption = "Get-off time vs. coverage assignment")
+
+edge_plays %>%
+  mutate(has_get_off = !is.na(player_get_off)) %>%
+  count(lined_up_position, has_get_off) %>%
+  pivot_wider(names_from = has_get_off, values_from = n, values_fill = 0,
+              names_prefix = "get_off_") %>%
+  show_table(caption = "Alignment vs. get-off time")
+
+edge_plays %>%
+  filter(is_rush_snap(.)) %>%
+  count(blitzing = coalesce(as.character(blitzing), "NA")) %>%
+  show_table(caption = "Rush snaps by blitz flag")
+```
+
+Snaps the rule leaves out. If many of these are real rushes (for example, rushers
+who never crossed the line, so NGS has no get-off time), the sample is biased
+toward successful rushes.
+
+```{r excluded-snaps}
+edge_plays %>%
+  mutate(
+    rule = case_when(
+      is_rush_snap(.) ~ "rush (included)",
+      !is.na(coverage_assignment_at_snap) &
+        coverage_assignment_at_snap != "NO_ASSIGNMENT" ~ "has coverage assignment",
+      TRUE ~ "no get-off time, no assignment"
+    ),
+    pressure = is_pressure(.),
+    sack = coalesce(sack, 0) > 0
+  ) %>%
+  group_by(rule) %>%
+  summarise(snaps = n(),
+            pressure_rate = round(mean(pressure), 3),
+            sack_rate = round(mean(sack), 3),
+            share_edge_alignment = round(mean(lined_up_position == "EDGE"), 3),
+            .groups = "drop") %>%
+  show_table(caption = "Edge pass-play snaps by rush rule")
+```
+
+```{r rush-snaps}
+add_outcomes <- function(df) {
+  df %>%
+    mutate(pressure = is_pressure(.),
+           sack = coalesce(sack, 0) > 0,
+           # a pressure that beat a blocker, which is what a move can win
+           blocked_pressure = pressure & !(unblocked_pressure %in% 1),
+           rookie_season = season == draft_year)
+}
+
+rush <- edge_plays %>% filter(is_rush_snap(.)) %>% add_outcomes()
+
+# Snaps the rule leaves out that might still be rushes; step 2 checks their paths
+candidates <- edge_plays %>%
+  filter(is.na(player_get_off),
+         is.na(coverage_assignment_at_snap) |
+           coverage_assignment_at_snap == "NO_ASSIGNMENT") %>%
+  add_outcomes()
+
+stopifnot(!anyDuplicated(rush[keys]), !anyDuplicated(candidates[keys]))
+
+# Sacks should almost always count as pressures
+rush %>% count(sack, pressure) %>% show_table(caption = "Sacks vs. pressures")
+
+# Pressures with no blocker are not a win for a rush move
+rush %>%
+  summarise(
+    pressures = sum(pressure),
+    unblocked_non_missing = sum(!is.na(unblocked_pressure)),
+    unblocked_pressures = sum(pressure & unblocked_pressure %in% 1),
+    share_of_pressures_unblocked =
+      round(sum(pressure & unblocked_pressure %in% 1) / sum(pressure), 3)
+  ) %>%
+  show_table(caption = "Unblocked pressures")
+
+rush %>%
+  summarise(snaps = n(), players = n_distinct(nfl_id),
+            pressure_rate = round(mean(pressure), 3),
+            blocked_pressure_rate = round(mean(blocked_pressure), 3)) %>%
+  show_table(caption = "All rush snaps")
+```
+
+### Snaps per player
+
+```{r snaps-per-player}
+player_snaps <- rush %>%
+  group_by(nfl_id, display_name, nfl_position, draft_year) %>%
+  summarise(all_snaps = n(),
+            rookie_snaps = sum(rookie_season),
+            pressure_rate = mean(pressure),
+            .groups = "drop")
+
+bin_table <- function(col) {
+  sapply(cfg$snap_bins, function(k) sum(player_snaps[[col]] >= k))
+}
+tibble(min_rush_snaps = cfg$snap_bins,
+       all_seasons = bin_table("all_snaps"),
+       rookie_season_only = bin_table("rookie_snaps")) %>%
+  show_table(caption = "Players with at least this many rush snaps")
+
+ggplot(player_snaps, aes(all_snaps)) +
+  geom_histogram(binwidth = 25, fill = "grey60", colour = "white") +
+  labs(x = "Rush snaps per player (all seasons)", y = "Players") +
+  theme_bw()
+```
+
+## 3. Combine coverage
+
+```{r combine}
+combine_tracking <- read_bdb(
+  "combine_tracking.csv",
+  c("nfl_id", "event_id", "entity_type", "drill_type", "drill_name", "attempt")
+) %>%
+  filter(entity_type == "PLAYER") %>%
+  semi_join(pool, by = "nfl_id")
+
+# One row per player and drill attempt
+attempts <- combine_tracking %>%
+  distinct(nfl_id, event_id, drill_type, drill_name, attempt)
+
+attempts %>%
+  count(drill_type, drill_name, name = "attempts") %>%
+  left_join(attempts %>% group_by(drill_type, drill_name) %>%
+              summarise(players = n_distinct(nfl_id), .groups = "drop"),
+            by = c("drill_type", "drill_name")) %>%
+  arrange(drill_type, desc(attempts)) %>%
+  show_table(caption = "Combine drills for edge rushers", longtable = TRUE)
+
+combine_results <- read_bdb(
+  "combine_results.csv",
+  c("nfl_id", "combine_height", "combine_weight", "arm_length", "forty",
+    "ten_yd_split", "three_cone", "short_shuttle", "vertical", "broad_jump",
+    "bench_reps")
+) %>% semi_join(pool, by = "nfl_id")
+
+combine_flags <- attempts %>%
+  group_by(nfl_id) %>%
+  summarise(track_forty   = any(drill_type == "FORTY_YARD_DASH"),
+            track_3cone   = any(drill_type == "THREE_CONE_DRILL"),
+            track_shuttle = any(drill_type == "SHORT_SHUTTLE"),
+            track_dl      = any(drill_type == "SKILL_DRILLS_DL"),
+            .groups = "drop")
+
+pool_status <- pool %>%
+  left_join(combine_flags, by = "nfl_id") %>%
+  mutate(across(starts_with("track_"), ~ coalesce(.x, FALSE))) %>%
+  left_join(combine_results, by = "nfl_id") %>%
+  left_join(select(player_snaps, nfl_id, all_snaps, rookie_snaps),
+            by = "nfl_id") %>%
+  mutate(across(c(all_snaps, rookie_snaps), ~ coalesce(.x, 0L)))
+
+pool_status %>%
+  summarise(players = n(),
+            forty_tracked = sum(track_forty),
+            cone_tracked = sum(track_3cone),
+            shuttle_tracked = sum(track_shuttle),
+            dl_drills_tracked = sum(track_dl),
+            forty_time = sum(!is.na(forty)),
+            three_cone_time = sum(!is.na(three_cone))) %>%
+  show_table(caption = "Combine data among all edge players")
+```
+
+## 4. Game tracking check
+
+Tracking is read for rush snaps of pool players only and cached, so later steps
+do not read the large files again. The cache stores a signature of the rush
+snaps it was built from and rebuilds itself if the snaps change, so a changed
+rush rule can never leave stale snaps behind.
+
+```{r tracking}
+cache_file <- file.path(cfg$cache_dir, "rush_tracking.rds")
+
+read_season_tracking <- function(yr, snaps) {
+  data.table::fread(
+    file.path(cfg$data_dir, paste0("game_tracking_", yr, ".csv")),
+    select = c(keys, "time", "x", "y", "s", "a", "dis", "o", "dir", "event"),
+    colClasses = list(character = "time"),
+    na.strings = c("", "NA", "null"),
+    data.table = FALSE, showProgress = FALSE
+  ) %>%
+    semi_join(snaps, by = keys)
+}
+
+# Tracking is cached for rush snaps and for the candidate snaps checked in step 2
+track_snaps <- bind_rows(select(rush, all_of(keys), season),
+                         select(candidates, all_of(keys), season))
+signature <- paste(nrow(track_snaps), sum(as.numeric(track_snaps$game_id)),
+                   sum(as.numeric(track_snaps$play_id)),
+                   sum(as.numeric(track_snaps$nfl_id)))
+cached <- if (!cfg$rebuild_cache && file.exists(cache_file)) {
+  readRDS(cache_file)
+} else {
+  NULL
+}
+cache_is_current <- is.list(cached) && !is.data.frame(cached) &&
+  identical(cached$signature, signature)
+
+if (!cache_is_current) {
+  all_tracking <- bind_rows(lapply(cfg$seasons, function(yr) {
+    read_season_tracking(yr, filter(track_snaps, season == yr))
+  })) %>%
+    mutate(time = as.POSIXct(time, format = "%Y-%m-%dT%H:%M:%OS", tz = "UTC")) %>%
+    arrange(game_id, play_id, nfl_id, time) %>%
+    group_by(across(all_of(keys))) %>%
+    mutate(t = as.numeric(difftime(time, time[event %in% "ball_snap"][1],
+                                   units = "secs"))) %>%
+    ungroup()
+  saveRDS(list(signature = signature, tracking = all_tracking), cache_file)
+} else {
+  all_tracking <- cached$tracking
+}
+
+# The snap tables step 2 reads
+saveRDS(list(rush = rush, candidates = candidates),
+        file.path(cfg$cache_dir, "snaps.rds"))
+
+# This audit looks at current rush snaps only, whatever the cache held
+tracking <- semi_join(all_tracking, rush, by = keys)
+
+snap_qc <- tracking %>%
+  group_by(across(all_of(keys))) %>%
+  summarise(
+    frames        = n(),
+    has_snap      = any(event %in% "ball_snap"),
+    has_throw     = any(event %in% "pass_forward"),
+    has_sack      = any(event %in% "qb_sack"),
+    throw_sec     = t[event %in% "pass_forward"][1],
+    pre_snap_frames = sum(t < 0, na.rm = TRUE),
+    o_missing     = mean(is.na(o)),
+    post_snap_sec = max(t, na.rm = TRUE),
+    max_speed     = max(s, na.rm = TRUE),
+    max_gap       = suppressWarnings(max(diff(t), na.rm = TRUE)),
+    .groups = "drop"
+  ) %>%
+  left_join(select(rush, all_of(keys), season, pass_result), by = keys) %>%
+  # seconds a rush could develop: until the throw if there is one
+  mutate(rush_sec = pmin(post_snap_sec, throw_sec, na.rm = TRUE))
+
+snap_qc %>%
+  group_by(season) %>%
+  summarise(
+    rush_snaps_tracked = n(),
+    share_with_snap_tag = round(mean(has_snap), 3),
+    share_with_throw_tag = round(mean(has_throw), 3),
+    share_with_sack_tag = round(mean(has_sack), 3),
+    median_throw_sec = round(median(throw_sec, na.rm = TRUE), 2),
+    share_rush_long_enough = round(mean(rush_sec >= cfg$min_throw_sec), 3),
+    median_pre_snap_frames = median(pre_snap_frames),
+    share_orientation_missing = round(mean(o_missing > 0.05), 3),
+    speeds_over_12 = sum(max_speed > 12),
+    gaps_over_0.2s = sum(max_gap > 0.2),
+    .groups = "drop"
+  ) %>%
+  show_table(caption = "Tracking quality for rush snaps")
+
+# Snaps with neither a throw nor a sack tag: what are they?
+snap_qc %>%
+  filter(!has_throw, !has_sack) %>%
+  group_by(pass_result) %>%
+  summarise(snaps = n(),
+            median_seconds_tracked = round(median(post_snap_sec), 2),
+            .groups = "drop") %>%
+  show_table(caption = "Snaps without a throw or sack tag")
+
+# Rush snaps in player_play that have no tracking at all
+rush %>%
+  anti_join(snap_qc, by = keys) %>%
+  count(season, name = "rush_snaps_without_tracking") %>%
+  show_table(caption = "Missing tracking")
+```
+
+## 5. Gate: is the sample large enough?
+
+A player counts if he has enough usable rush snaps **and** the Combine tracking
+listed in `cfg$combine_required`. A snap is usable if the rush could develop for
+`cfg$min_throw_sec` seconds (until the throw, if there was one). Fewer than about
+30 players can only detect large relationships, so the table also shows the
+smallest correlation we could detect with 80% power.
+
+```{r gate}
+usable_snaps <- snap_qc %>%
+  filter(has_snap, rush_sec >= cfg$min_throw_sec) %>%
+  inner_join(select(rush, all_of(keys), rookie_season), by = keys) %>%
+  group_by(nfl_id) %>%
+  summarise(usable_all = n(), usable_rookie = sum(rookie_season),
+            .groups = "drop")
+
+eligible <- pool_status %>%
+  left_join(usable_snaps, by = "nfl_id") %>%
+  mutate(across(starts_with("usable_"), ~ coalesce(.x, 0L)),
+         combine_ok = rowSums(across(all_of(cfg$combine_required))) ==
+           length(cfg$combine_required))
+
+gate <- tibble(
+  sample = c("all seasons", "rookie season only"),
+  players_enough_snaps = c(
+    sum(eligible$usable_all >= cfg$gate_snaps),
+    sum(eligible$usable_rookie >= cfg$gate_snaps)),
+  with_combine_tracking = c(
+    sum(eligible$usable_all >= cfg$gate_snaps & eligible$combine_ok),
+    sum(eligible$usable_rookie >= cfg$gate_snaps & eligible$combine_ok))
+) %>%
+  mutate(
+    # correlation detectable with 80% power at alpha = 0.05 (Fisher z)
+    detectable_r = round(tanh(2.8 / sqrt(pmax(with_combine_tracking - 3, 1))), 2),
+    decision = if_else(with_combine_tracking >= cfg$gate_players,
+                       "PASS", "WIDEN"))
+
+show_table(gate, caption = paste0(
+  "Gate: ", cfg$gate_players, " players with ", cfg$gate_snaps,
+  "+ usable rush snaps and ", paste(cfg$combine_required, collapse = " + ")))
+```
+
+If a row says **WIDEN**, the options in order are: use all seasons, relax the
+required Combine tracking, or lower `gate_snaps`. Interior linemen are not added
+to this pool, because their rush strategies differ from edge rushers'. Each
+choice should be written down before step 2.
+
+```{r session}
+sessionInfo()
+```
