@@ -155,17 +155,27 @@ screens %>%
   geom_vline(xintercept = 0, linetype = "dashed") +
   geom_pointrange(aes(xmin = low, xmax = high)) +
   facet_wrap(~ response, ncol = 3) +
-  labs(x = "Effect of +1 SD of the feature (SDs of the response, 95% interval)", y = NULL, subtile="features alone") +
+  labs(x = "Effect of +1 SD of the feature (SDs of the response, 95% interval)", y = NULL, subtitle="features alone") +
   theme_bw(base_size = 8)
 
 screens %>%
-  filter(adjust == "alone") %>%
+  filter(adjust == "with_weight") %>%
   mutate(response = unname(cfg$responses[response])) %>%
   ggplot(aes(effect_sd, feature)) +
   geom_vline(xintercept = 0, linetype = "dashed") +
   geom_pointrange(aes(xmin = low, xmax = high)) +
   facet_wrap(~ response, ncol = 3) +
-  labs(x = "Effect of +1 SD of the feature (SDs of the response, 95% interval)", y = NULL) +
+  labs(x = "Effect of +1 SD of the feature (SDs of the response, 95% interval)", y = NULL, subtitle="with weight") +
+  theme_bw(base_size = 8)
+
+screens %>%
+  filter(adjust == "with_draft") %>%
+  mutate(response = unname(cfg$responses[response])) %>%
+  ggplot(aes(effect_sd, feature)) +
+  geom_vline(xintercept = 0, linetype = "dashed") +
+  geom_pointrange(aes(xmin = low, xmax = high)) +
+  facet_wrap(~ response, ncol = 3) +
+  labs(x = "Effect of +1 SD of the feature (SDs of the response, 95% interval)", y = NULL, subtitle="with draft") +
   theme_bw(base_size = 8)
 ```
 
