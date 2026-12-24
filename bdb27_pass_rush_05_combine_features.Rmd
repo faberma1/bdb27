@@ -1,0 +1,210 @@
+---
+title: "BDB 2027 Pass Rush, Step 5: Combine Features"
+author: "Shane Faberman"
+output: pdf_document
+header-includes:
+  - \usepackage{longtable}
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE)
+```
+
+## Purpose
+
+Build one row per edge rusher of Combine features, **chosen in advance** from the
+step 4 inventory, with no game rush trait used anywhere in this notebook. Step 6
+then asks whether these features predict the game traits.
+
+The features, and why each was chosen:
+
+| Feature | Source | Why |
+|---|---|---|
+| `forty_top_speed` | tracking, 40-yard dash | repeats at 0.94 across attempts; matches official times at 0.93 |
+| `forty_t10_30` | tracking, 40-yard dash | time between 10 and 30 yards, independent of the clock start; repeats at 0.95 |
+| `ten_yd_split` | official | the first 10 yards (the tracked split fails because of the clock start) |
+| `pr_speed5` | tracking, pass rush drill | speed over the first 5 yards of path; repeats at 0.64 |
+| `pr_turn_deg` | tracking, pass rush drill | total heading change through the arc; repeats at 0.46 (exploratory) |
+
+`forty_top_speed` and `forty_t10_30` are almost the same measure, so no model
+will use both. Size (height, weight, arm length), the official 40, vertical and
+broad jump are kept as controls and baselines. Agility drills with a single
+attempt are left out because their reliability is unknown.
+
+## 0. Configuration
+
+```{r config}
+cfg <- list(
+  data_dir = "/Users/shanefaberman/Downloads/nfl-big-data-bowl-2027",
+  edge_positions = c("DE", "OLB"),
+  udfa_pick = 260        # draft slot assigned to undrafted players
+)
+cfg$cache_dir <- file.path(cfg$data_dir, "cache_pass_rush")
+```
+
+```{r libraries}
+library(dplyr)
+library(tidyr)
+library(knitr)
+library(ggplot2)
+
+source("bdb27_pass_rush_helpers.R")
+```
+
+## 1. Load
+
+```{r load}
+for (f in c("combine_inventory.rds", "player_traits.rds")) {
+  if (!file.exists(file.path(cfg$cache_dir, f))) stop("Missing ", f, ". Run steps 3 and 4 first.")
+}
+inventory <- readRDS(file.path(cfg$cache_dir, "combine_inventory.rds"))
+step3     <- readRDS(file.path(cfg$cache_dir, "player_traits.rds"))
+
+needed <- c("max_speed", "t_10_to_30", "pspeed_5", "turn_deg")
+if (!all(needed %in% names(inventory$attempt_metrics))) {
+  stop("Rerun step 4: it now saves ", paste(setdiff(needed, names(inventory$attempt_metrics)),
+                                           collapse = ", "))
+}
+
+players <- read_bdb("players.csv",
+                    c("nfl_id", "display_name", "nfl_position", "draft_year",
+                      "draft_overall_pick")) %>%
+  filter(nfl_position %in% cfg$edge_positions)
+
+trait_ids <- inventory$trait_ids       # players with enough snaps for game traits
+```
+
+## 2. Tracking features (mean of a player's attempts)
+
+```{r tracking-features}
+over_attempts <- function(drill, measure, name) {
+  inventory$attempt_metrics %>%
+    filter(drill_name == drill, !is.na(.data[[measure]])) %>%
+    group_by(nfl_id) %>%
+    summarise(value = mean(.data[[measure]]), attempts = n(), .groups = "drop") %>%
+    rename(!!name := value, !!paste0(name, "_attempts") := attempts)
+}
+
+tracked <- over_attempts("FORTY_YARD_DASH", "max_speed", "forty_top_speed") %>%
+  full_join(over_attempts("FORTY_YARD_DASH", "t_10_to_30", "forty_t10_30"), by = "nfl_id") %>%
+  full_join(over_attempts("PASS_RUSH_DRILL", "pspeed_5", "pr_speed5"), by = "nfl_id") %>%
+  full_join(over_attempts("PASS_RUSH_DRILL", "turn_deg", "pr_turn_deg"), by = "nfl_id")
+```
+
+## 3. Official measures, size and draft slot
+
+```{r official-features}
+official <- inventory$official %>%
+  select(nfl_id, height = combine_height, weight = combine_weight,
+         arm_length, forty, ten_yd_split, vertical, broad_jump)
+
+prod_scores <- read_bdb("combine_results.csv", c("nfl_id", "ngs_college_production_score"))
+
+features <- players %>%
+  left_join(official, by = "nfl_id") %>%
+  left_join(tracked, by = "nfl_id") %>%
+  left_join(prod_scores, by = "nfl_id") %>%
+  mutate(
+    in_game_sample = nfl_id %in% trait_ids,
+    pick = coalesce(as.numeric(draft_overall_pick), cfg$udfa_pick),
+    undrafted = is.na(draft_overall_pick),
+    log_pick = log(pick)
+  )
+
+stopifnot(!anyDuplicated(features$nfl_id))
+```
+
+### Coverage among players with game traits
+
+```{r coverage}
+feature_names <- c("forty_top_speed", "forty_t10_30", "ten_yd_split", "pr_speed5",
+                   "pr_turn_deg")
+control_names <- c("height", "weight", "arm_length", "forty", "vertical", "broad_jump", "ngs_college_production_score")
+
+features %>%
+  filter(in_game_sample) %>%
+  summarise(across(all_of(c(feature_names, control_names)),
+                   ~ sum(!is.na(.x)))) %>%
+  pivot_longer(everything(), names_to = "measure", values_to = "players") %>%
+  mutate(of = sum(features$in_game_sample)) %>%
+  show_table(caption = "Players with each feature")
+
+features %>%
+  filter(in_game_sample) %>%
+  summarise(
+    `all three main features (top speed, 10-yd split, pass rush speed)` =
+      sum(complete.cases(forty_top_speed, ten_yd_split, pr_speed5)),
+    `...and weight and official 40 (for the baseline comparison)` =
+      sum(complete.cases(forty_top_speed, ten_yd_split, pr_speed5, weight, forty))) %>%
+  pivot_longer(everything(), names_to = "complete cases", values_to = "players") %>%
+  show_table(caption = "Players available for the combined models")
+```
+
+## 4. How the features relate
+
+```{r relations}
+sample_feats <- features %>% filter(in_game_sample)
+
+sample_feats %>%
+  select(all_of(c(feature_names, "weight", "forty"))) %>%
+  cor(use = "pairwise.complete.obs") %>%
+  round(2) %>%
+  as.data.frame() %>%
+  tibble::rownames_to_column("feature") %>%
+  show_table(caption = "Correlation between features (players with game traits)")
+```
+
+```{r distributions, fig.width=8, fig.height=4}
+sample_feats %>%
+  select(all_of(feature_names)) %>%
+  pivot_longer(everything(), names_to = "feature", values_to = "value") %>%
+  filter(!is.na(value)) %>%
+  ggplot(aes(value)) +
+  geom_histogram(bins = 12, fill = "grey60", colour = "white") +
+  facet_wrap(~ feature, scales = "free", ncol = 3) +
+  theme_bw(base_size = 8)
+```
+
+## 5. Draft slot, with athletic and size measures removed
+
+Draft position partly reflects athleticism, so entering it directly would
+absorb some of the Combine effect. This is the part of a player's draft slot
+(on the log scale) that his size, vertical and broad jump do not explain: film,
+college production and team need.
+
+```{r draft}
+predictors <- c("height", "weight", "arm_length", "vertical", "broad_jump","ngs_college_production_score")
+predictors <- predictors[sapply(predictors, function(v) sd(features[[v]], na.rm = TRUE) > 0)]
+
+fit_pick <- lm(reformulate(predictors, "log_pick"),
+               data = filter(features, in_game_sample), na.action = na.exclude)
+features$draft_unexplained <- NA_real_
+in_sample <- features$in_game_sample
+features$draft_unexplained[in_sample] <- unname(resid(fit_pick))
+
+tibble(players_with_value = sum(!is.na(features$draft_unexplained)),
+       r_squared_of_draft_slot = round(summary(fit_pick)$r.squared, 2)) %>%
+  show_table(caption = "How much of draft slot the size and athletic measures explain")
+summary(fit_pick)
+```
+
+## 6. Standardize and save
+
+Each feature is also saved as a z-score within the game-trait sample, so a
+coefficient in step 6 reads as "per standard deviation of the feature".
+
+```{r save}
+z <- function(x, ref) (x - mean(ref, na.rm = TRUE)) / sd(ref, na.rm = TRUE)
+for (v in c(feature_names, control_names, "draft_unexplained")) {
+  ref <- features[[v]][features$in_game_sample]
+  features[[paste0(v, "_z")]] <- z(features[[v]], ref)
+}
+
+saveRDS(list(features = features, feature_names = feature_names,
+             control_names = control_names, config = cfg),
+        file.path(cfg$cache_dir, "combine_features.rds"))
+```
+
+```{r session}
+sessionInfo()
+```

@@ -1,0 +1,337 @@
+---
+title: "BDB 2027 Pass Rush, Step 6: Do Combine Features Predict Game Rush Traits?"
+author: "Shane Faberman"
+output: pdf_document
+header-includes:
+  - \usepackage{longtable}
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE)
+```
+
+## Purpose
+
+Test whether the Combine features from step 5 predict the game rush traits from
+step 3. Everything below was fixed before looking at any result:
+
+- **Responses:** speed at 1 second (primary), net movement toward center, and bend
+  beyond what his speed explains (exploratory). Each is the player's shrunken
+  average (BLUP) after alignment, down, distance and season are removed.
+- **Features:** the five from step 5, each tested alone, then with weight held fixed.
+- **Two ways to test.** *Two-stage*: regress the player-level BLUP on the feature.
+  *One-stage*: a mixed model on every snap with the feature as a player-level
+  predictor and the snap-level controls included. They should agree in sign and
+  significance; their coefficients differ in size because the BLUP is shrunken.
+- **Decision rule:** a feature is **supported** for a response if its two-stage
+  q-value (Benjamini-Hochberg across the five features) is below `q_cut` **and** its
+  one-stage p-value is below `p_cut` with the same sign. The Combine features
+  **add** to a baseline only if the 90% interval for the improvement in
+  leave-one-player-out prediction error excludes zero.
+- **Sensitivity:** team removed from the response, and draft slot (the part not
+  explained by size and athletic measures) held fixed.
+
+With a few dozen players, only fairly large relationships can show up, and the
+write-up has to say so. A null result here is still an answer: it says the
+Combine measures do not predict these game traits in this sample.
+
+## 0. Configuration
+
+```{r config}
+cfg <- list(
+  data_dir = "/Users/shanefaberman/Downloads/nfl-big-data-bowl-2027",
+  responses = c(speed_1s = "Speed at 1 s",
+                lateral_h = "Net movement toward center",
+                bend_given_speed = "Bend beyond speed (exploratory)"),
+  q_cut = 0.10,
+  p_cut = 0.10,
+  n_boot = 2000,
+  baseline_terms = c("weight_z", "forty_z"),
+  extended_terms = c("forty_top_speed_z", "ten_yd_split_z", "pr_speed5_z"),
+  seed = 2027
+)
+cfg$cache_dir <- file.path(cfg$data_dir, "cache_pass_rush")
+set.seed(cfg$seed)
+```
+
+```{r libraries}
+library(dplyr)
+library(tidyr)
+library(knitr)
+library(ggplot2)
+
+source("bdb27_pass_rush_helpers.R")
+```
+
+## 1. Load
+
+```{r load}
+need <- c("combine_features.rds", "player_traits.rds", "snap_traits.rds")
+for (f in need) {
+  if (!file.exists(file.path(cfg$cache_dir, f))) stop("Missing ", f, ". Run steps 3 to 5 first.")
+}
+combine <- readRDS(file.path(cfg$cache_dir, "combine_features.rds"))
+step3   <- readRDS(file.path(cfg$cache_dir, "player_traits.rds"))
+snap    <- readRDS(file.path(cfg$cache_dir, "snap_traits.rds"))
+
+feature_names <- combine$feature_names
+z_cols <- paste0(c(feature_names, "weight", "forty", "draft_unexplained"), "_z")
+
+prod_scores <- read_bdb("combine_results.csv", c("nfl_id", "ngs_college_production_score"))
+
+player_data <- combine$features %>%
+  filter(in_game_sample) %>%
+  inner_join(select(step3$player_traits, nfl_id, snaps, starts_with("blup_")),
+             by = "nfl_id") %>% 
+  left_join(prod_scores, by="nfl_id")
+
+tibble(players = nrow(player_data),
+       median_snaps = median(player_data$snaps),
+       min_snaps = min(player_data$snaps)) %>%
+  show_table(caption = "Players in the analysis")
+
+player_data %>%
+  summarise(across(paste0("blup_", names(cfg$responses)), ~ round(sd(.x, na.rm = TRUE), 3))) %>%
+  pivot_longer(everything(), names_to = "response", values_to = "sd_of_player_blup") %>%
+  show_table(caption = "Spread of the player-level responses")
+```
+
+## 2. Two-stage screens
+
+For each response and feature: the player's BLUP regressed on the feature (a
+z-score), alone, with weight, and with the unexplained part of draft slot. The
+effect is shown per standard deviation of the feature, in standard deviations of
+the response; `t` is the number to compare with step 3.
+
+```{r screens}
+adjust_sets <- list(alone = character(0), with_weight = "weight_z",
+                    with_draft = "draft_unexplained_z")
+
+screen_one <- function(data, response_col, feature, adjust_terms) {
+  fz <- paste0(feature, "_z")
+  adjust_terms <- setdiff(adjust_terms, fz)
+  d <- data[complete.cases(data[, c(response_col, fz, adjust_terms)]), ]
+  if (nrow(d) < 10 || sd(d[[fz]]) == 0 || sd(d[[response_col]]) == 0) return(NULL)
+  fit <- lm(reformulate(c(fz, adjust_terms), response_col), data = d)
+  co <- summary(fit)$coefficients[fz, ]
+  ci <- confint(fit)[fz, ]
+  tibble(players = nrow(d),
+         effect_sd = co[["Estimate"]] / sd(d[[response_col]]),
+         low = ci[[1]] / sd(d[[response_col]]), high = ci[[2]] / sd(d[[response_col]]),
+         t = co[["t value"]], p = co[["Pr(>|t|)"]],
+         spearman = cor(d[[response_col]], d[[fz]], method = "spearman"))
+}
+
+run_screens <- function(prefix) {
+  grid <- expand.grid(response = names(cfg$responses), feature = feature_names,
+                      adjust = names(adjust_sets), stringsAsFactors = FALSE)
+  bind_rows(lapply(seq_len(nrow(grid)), function(i) {
+    out <- screen_one(player_data, paste0(prefix, grid$response[i]),
+                      grid$feature[i], adjust_sets[[grid$adjust[i]]])
+    if (is.null(out)) return(NULL)
+    cbind(grid[i, ], out)
+  })) %>%
+    group_by(response, adjust) %>%
+    mutate(q = p.adjust(p, method = "BH")) %>%
+    ungroup()
+}
+
+screens <- run_screens("blup_")
+
+screens %>%
+  filter(adjust != "with_draft") %>%
+  mutate(response = unname(cfg$responses[response]),
+         across(c(effect_sd, low, high, t, spearman), ~ round(.x, 2)),
+         across(c(p, q), ~ signif(.x, 2))) %>%
+  select(response, feature, adjust, players, effect_sd, low, high, t, p, q, spearman) %>%
+  show_table(caption = "Two-stage screens", longtable = TRUE)
+```
+
+```{r screen-plot, fig.width=8, fig.height=4}
+screens %>%
+  filter(adjust == "alone") %>%
+  mutate(response = unname(cfg$responses[response])) %>%
+  ggplot(aes(effect_sd, feature)) +
+  geom_vline(xintercept = 0, linetype = "dashed") +
+  geom_pointrange(aes(xmin = low, xmax = high)) +
+  facet_wrap(~ response, ncol = 3) +
+  labs(x = "Effect of +1 SD of the feature (SDs of the response, 95% interval)", y = NULL) +
+  theme_bw(base_size = 8)
+```
+
+## 3. One-stage mixed models
+
+Every snap, with the snap-level controls and a random effect for the player and
+the game. The feature is a player-level predictor.
+
+```{r one-stage}
+snap_model_data <- snap %>%
+  inner_join(select(player_data, nfl_id, all_of(z_cols)), by = "nfl_id") %>%
+  mutate(season = factor(season))
+
+one_stage <- function(response, feature, adjust_terms) {
+  fz <- paste0(feature, "_z")
+  adjust_terms <- setdiff(adjust_terms, fz)
+  controls <- c("y_offset", "depth0", "down", "yards_to_go", "season", "ngs_college_production_score")
+  d <- snap_model_data[complete.cases(snap_model_data[, c(response, fz, adjust_terms, controls)]), ]
+  controls <- controls[sapply(controls, function(v) n_distinct(d[[v]]) > 1)]
+  if (n_distinct(d$nfl_id) < 10 || sd(d[[fz]]) == 0 || sd(d[[response]]) == 0) return(NULL)
+  fit <- tryCatch(
+    lmerTest::lmer(
+      reformulate(c(fz, adjust_terms, controls, "(1 | nfl_id)", "(1 | game_id)"), response),
+      data = d),
+    error = function(e) NULL)
+  if (is.null(fit)) return(NULL)   # the model could not be fitted for this pair
+  co <- coef(summary(fit))[fz, ]
+  tibble(players = n_distinct(d$nfl_id), snaps = nrow(d),
+         one_stage_t = co[["t value"]], one_stage_p = co[["Pr(>|t|)"]],
+         one_stage_effect = co[["Estimate"]])
+}
+
+grid1 <- expand.grid(response = names(cfg$responses), feature = feature_names,
+                     adjust = c("alone", "with_weight"), stringsAsFactors = FALSE)
+one <- bind_rows(lapply(seq_len(nrow(grid1)), function(i) {
+  out <- one_stage(grid1$response[i], grid1$feature[i], adjust_sets[[grid1$adjust[i]]])
+  if (is.null(out)) NULL else cbind(grid1[i, ], out)
+}))
+
+if (nrow(one) == 0) one <- tibble(response = character(), feature = character(), adjust = character(), players = integer(), snaps = integer(), one_stage_t = numeric(), one_stage_p = numeric(), one_stage_effect = numeric())
+
+comparison <- screens %>%
+  filter(adjust %in% c("alone", "with_weight")) %>%
+  select(response, feature, adjust, two_stage_t = t, two_stage_p = p, q) %>%
+  left_join(one, by = c("response", "feature", "adjust")) %>%
+  mutate(same_sign = sign(two_stage_t) == sign(one_stage_t))
+
+comparison %>%
+  mutate(response = unname(cfg$responses[response]),
+         across(c(two_stage_t, one_stage_t), ~ round(.x, 2)),
+         across(c(two_stage_p, one_stage_p, q), ~ signif(.x, 2))) %>%
+  select(response, feature, adjust, two_stage_t, one_stage_t, two_stage_p,
+         one_stage_p, q, same_sign) %>%
+  show_table(caption = "Two-stage vs. one-stage (compare t values, not coefficients)",
+             longtable = TRUE)
+```
+
+## 4. Do the Combine features add to a baseline?
+
+Leave-one-player-out prediction. Each player is predicted from a model fitted
+to everyone else. The interval is a paired bootstrap over players of the
+difference in squared error (positive means the Combine features predict
+better).
+
+```{r prediction}
+# keep only terms that exist and vary
+usable_terms <- function(data, terms) {
+  terms[sapply(terms, function(v) v %in% names(data) &&
+                 sum(!is.na(data[[v]])) >= 10 && sd(data[[v]], na.rm = TRUE) > 0)]
+}
+
+loo_compare <- function(data, response, base_terms, ext_terms) {
+  base_terms <- usable_terms(data, base_terms)
+  ext_terms  <- usable_terms(data, ext_terms)
+  if (length(ext_terms) == 0 || !response %in% names(data)) return(NULL)
+  need <- c(response, base_terms, ext_terms)
+  d <- data[complete.cases(data[, need]), ]
+  n <- nrow(d)
+  if (n < 15) return(NULL)
+  err <- t(sapply(seq_len(n), function(i) {
+    tr <- d[-i, ]; te <- d[i, , drop = FALSE]
+    f0 <- reformulate(base_terms, response); f1 <- reformulate(c(base_terms, ext_terms), response)
+    c(te[[response]] - predict(lm(f0, tr), te), te[[response]] - predict(lm(f1, tr), te))
+  }))
+  se0 <- err[, 1]^2; se1 <- err[, 2]^2
+  diffs <- replicate(cfg$n_boot, { i <- sample(n, replace = TRUE); mean(se0[i]) - mean(se1[i]) })
+  sst <- sum((d[[response]] - mean(d[[response]]))^2)
+  tibble(players = n,
+         r2_baseline = 1 - sum(se0) / sst, r2_with_combine = 1 - sum(se1) / sst,
+         improvement_low = unname(quantile(diffs, 0.05)),
+         improvement_high = unname(quantile(diffs, 0.95)),
+         combine_helps = unname(quantile(diffs, 0.05)) > 0)
+}
+
+pred_grid <- expand.grid(response = names(cfg$responses),
+                         baseline = c("weight only", "weight + official 40"),
+                         stringsAsFactors = FALSE)
+pred <- bind_rows(lapply(seq_len(nrow(pred_grid)), function(i) {
+  base <- if (pred_grid$baseline[i] == "weight only") "weight_z" else cfg$baseline_terms
+  out <- loo_compare(player_data, paste0("blup_", pred_grid$response[i]), base,
+                     cfg$extended_terms)
+  if (is.null(out)) NULL else cbind(pred_grid[i, ], out)
+}))
+
+if (nrow(pred) == 0) {
+  pred <- tibble(response = character(), baseline = character(), players = integer(),
+                 r2_baseline = numeric(), r2_with_combine = numeric(),
+                 improvement_low = numeric(), improvement_high = numeric(),
+                 combine_helps = logical())
+  message("Too few complete players for the prediction comparison.")
+}
+
+pred %>%
+  mutate(response = unname(cfg$responses[response]),
+         across(where(is.numeric), ~ round(.x, 3))) %>%
+  show_table(caption = "Leave-one-player-out prediction: baseline vs. baseline + Combine tracking features")
+```
+
+## 5. Sensitivity
+
+The same two-stage screens with the team's average removed from the response,
+and with the unexplained part of draft slot held fixed.
+
+```{r sensitivity}
+screens_team <- run_screens("blup_team_")
+
+bind_rows(
+  screens %>% filter(adjust == "alone") %>% mutate(version = "main"),
+  screens_team %>% filter(adjust == "alone") %>% mutate(version = "team removed"),
+  screens %>% filter(adjust == "with_draft") %>% mutate(version = "main + draft slot")
+) %>%
+  mutate(response = unname(cfg$responses[response])) %>%
+  select(response, feature, version, t) %>%
+  mutate(t = round(t, 2)) %>%
+  pivot_wider(names_from = version, values_from = t) %>%
+  show_table(caption = "t values: main, team removed, and with draft slot held fixed",
+             longtable = TRUE)
+```
+
+## 6. Verdict
+
+```{r verdict}
+verdict <- comparison %>%
+  filter(adjust == "alone") %>%
+  mutate(supported = q < cfg$q_cut & one_stage_p < cfg$p_cut & same_sign) %>%
+  group_by(response) %>%
+  arrange(two_stage_p, .by_group = TRUE) %>%
+  summarise(
+    strongest_feature = first(feature),
+    two_stage_t = round(first(two_stage_t), 2),
+    q = signif(first(q), 2),
+    one_stage_p = signif(first(one_stage_p), 2),
+    features_supported = sum(supported),
+    which_supported = paste(feature[supported], collapse = ", "),
+    .groups = "drop") %>%
+  left_join(pred %>% filter(baseline == "weight + official 40") %>%
+              select(response, combine_helps_beyond_baseline = combine_helps),
+            by = "response") %>%
+  mutate(response = unname(cfg$responses[response]))
+
+show_table(verdict, caption = "Verdict under the preset decision rule")
+```
+
+```{r scatter, fig.width=8, fig.height=5}
+player_data %>%
+  select(display_name, blup_speed_1s, all_of(paste0(feature_names, "_z"))) %>%
+  pivot_longer(-c(display_name, blup_speed_1s), names_to = "feature", values_to = "z") %>%
+  filter(!is.na(z)) %>%
+  ggplot(aes(z, blup_speed_1s)) +
+  geom_point(size = 1.2, alpha = 0.8) +
+  geom_smooth(method = "lm", se = FALSE, colour = "red", linewidth = 0.5) +
+  facet_wrap(~ feature, ncol = 3) +
+  labs(x = "Feature (z-score)", y = "Speed at 1 s, adjusted (shrunken player average)") +
+  theme_bw(base_size = 8)
+```
+
+```{r session}
+sessionInfo()
+```
