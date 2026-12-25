@@ -396,35 +396,38 @@ The saved table has three kinds of column for each trait, one row per player:
   BLUP, from the player random effect). Use this as the response variable.
 
 ```{r save}
-player_traits <- bind_rows(blups) %>%
-  filter(adjusted == "sit") %>%
-  select(trait, nfl_id, blup) %>%
-  pivot_wider(names_from = trait, values_from = blup, names_prefix = "blup_") %>%
-  left_join(
-    snaps %>% group_by(nfl_id, display_name) %>%
-      summarise(snaps = n(), seasons = n_distinct(season),
-                across(all_of(names(traits)), ~ mean(.x, na.rm = TRUE),
-                       .names = "{.col}_raw_mean"),
-                across(paste0(names(traits), "__sit"), ~ mean(.x, na.rm = TRUE)),
-                .groups = "drop") %>%
-      rename_with(~ paste0(sub("__sit$", "", .x), "_adj_mean"), ends_with("__sit")),
-    by = "nfl_id")
+blup_wide <- function(adj, prefix) {
+  bind_rows(blups) %>%
+    filter(adjusted == adj) %>%
+    select(trait, nfl_id, blup) %>%
+    pivot_wider(names_from = trait, values_from = blup, names_prefix = prefix)
+}
+
+player_summary <- snaps %>%
+  group_by(nfl_id, display_name) %>%
+  summarise(snaps = n(), seasons = n_distinct(season),
+            across(all_of(names(traits)), ~ mean(.x, na.rm = TRUE),
+                   .names = "{.col}_raw_mean"),
+            across(paste0(names(traits), "__sit"), ~ mean(.x, na.rm = TRUE)),
+            .groups = "drop") %>%
+  rename_with(~ paste0(sub("__sit$", "", .x), "_adj_mean"), ends_with("__sit"))
+
+# blup_<trait>: alignment and situation removed. blup_team_<trait>: team removed too.
+player_traits <- blup_wide("sit", "blup_") %>%
+  left_join(blup_wide("team", "blup_team_"), by = "nfl_id") %>%
+  left_join(player_summary, by = "nfl_id")
+
+# Snap-level table for the one-stage model in step 6
+snap_traits <- snaps %>%
+  select(all_of(keys), team_abbr, season, y_offset, depth0, down, yards_to_go,
+         speed_at_snap, all_of(names(traits)))
+saveRDS(snap_traits, file.path(cfg$cache_dir, "snap_traits.rds"))
 
 saveRDS(list(player_traits = player_traits, repeatability = results,
              traits = traits, config = cfg[c("alignments", "min_half_snaps",
                                               "min_r", "max_p")]),
         file.path(cfg$cache_dir, "player_traits.rds"))
 
-# Spread of the saved values, to make the three kinds of column concrete
-player_traits %>%
-  filter(snaps >= 2 * cfg$min_half_snaps) %>%
-  summarise(across(c(speed_1s_raw_mean, speed_1s_adj_mean, blup_speed_1s),
-                   list(min = min, median = median, max = max))) %>%
-  pivot_longer(everything(), names_to = c("column", "stat"),
-               names_pattern = "(.*)_(min|median|max)") %>%
-  pivot_wider(names_from = stat, values_from = value) %>%
-  mutate(across(where(is.numeric), ~ round(.x, 2))) %>%
-  show_table(caption = "Speed at 1 s: raw, adjusted and shrunken (the last two center on zero)")
 
 results %>% filter(adjusted == "alignment + situation", candidate) %>%
   transmute(candidate_traits = unname(traits[trait])) %>%

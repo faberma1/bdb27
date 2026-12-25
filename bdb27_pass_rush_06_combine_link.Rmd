@@ -186,7 +186,7 @@ the game. The feature is a player-level predictor.
 
 ```{r one-stage}
 snap_model_data <- snap %>%
-  inner_join(select(player_data, nfl_id, all_of(z_cols)), by = "nfl_id") %>%
+  inner_join(select(player_data, nfl_id, all_of(z_cols), ngs_college_production_score), by = "nfl_id") %>%
   mutate(season = factor(season))
 
 one_stage <- function(response, feature, adjust_terms) {
@@ -319,7 +319,7 @@ bind_rows(
 
 ```{r verdict}
 verdict <- comparison %>%
-  filter(adjust == "alone") %>%
+  filter(adjust %in% c("alone")) %>%
   mutate(supported = q < cfg$q_cut & one_stage_p < cfg$p_cut & same_sign) %>%
   group_by(response) %>%
   arrange(two_stage_p, .by_group = TRUE) %>%
