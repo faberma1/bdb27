@@ -82,8 +82,8 @@ prod_scores <- read_bdb("combine_results.csv", c("nfl_id", "ngs_college_producti
 player_data <- combine$features %>%
   filter(in_game_sample) %>%
   inner_join(select(step3$player_traits, nfl_id, snaps, starts_with("blup_")),
-             by = "nfl_id") %>% 
-  left_join(prod_scores, by="nfl_id")
+             by = "nfl_id") #%>% 
+  #left_join(prod_scores, by="nfl_id")
 
 tibble(players = nrow(player_data),
        median_snaps = median(player_data$snaps),
