@@ -117,9 +117,9 @@ stopifnot(!anyDuplicated(features$nfl_id))
 ### Coverage among players with game traits
 
 ```{r coverage}
-feature_names <- c("forty_top_speed", "forty_t10_30", "ten_yd_split", "pr_speed5",
+feature_names <- c("forty_top_speed", "forty_t10_30", "pr_speed5",
                    "pr_turn_deg")
-control_names <- c("height", "weight", "arm_length", "forty", "vertical", "broad_jump", "ngs_college_production_score")
+control_names <- c("height", "weight", "arm_length", "forty", "vertical", "broad_jump", "ngs_college_production_score", "ten_yd_split")
 
 features %>%
   filter(in_game_sample) %>%
@@ -146,7 +146,7 @@ features %>%
 sample_feats <- features %>% filter(in_game_sample)
 
 sample_feats %>%
-  select(all_of(c(feature_names, "weight", "forty"))) %>%
+  select(all_of(c(feature_names, "weight", "forty", "ten_yd_split"))) %>%
   cor(use = "pairwise.complete.obs") %>%
   round(2) %>%
   as.data.frame() %>%
@@ -173,7 +173,7 @@ absorb some of the Combine effect. This is the part of a player's draft slot
 college production and team need.
 
 ```{r draft}
-predictors <- c("height", "weight", "arm_length", "vertical", "broad_jump","ngs_college_production_score")
+predictors <- c("height", "weight", "arm_length", "vertical", "broad_jump","ngs_college_production_score", "ten_yd_split")
 predictors <- predictors[sapply(predictors, function(v) sd(features[[v]], na.rm = TRUE) > 0)]
 
 fit_pick <- lm(reformulate(predictors, "log_pick"),
