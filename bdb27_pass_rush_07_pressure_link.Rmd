@@ -32,6 +32,9 @@ at 1 second, move more toward the center, or bend more also create more pressure
 - **Sensitivity:** rushes of 2 seconds or more only; unblocked pressures counted;
   offense added; team removed from the trait; draft slot and college production held fixed.
 
+**Changed after the first results were seen (December 27):** the sample is now true edge
+rushers only (set in step 5). The rule and models are unchanged.
+
 This is an association. Pressure also depends on coverage, the blocker and how long
 the quarterback holds the ball, none of which is fully measured here.
 

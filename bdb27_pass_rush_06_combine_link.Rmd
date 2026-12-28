@@ -33,6 +33,8 @@ step 3. Everything below was fixed before looking at any result:
 - **Changed after the first results were seen (December 26):** production was added to
   the two-stage and prediction models, the official split was separated from the
   tracking features, and the verdict moved from "alone" to the adjusted models.
+- **Changed again (December 27):** the sample is now true edge rushers only (set in
+  step 5). Players who rush mostly from inside are left out.
 - **Sensitivity:** team removed from the response, and draft slot (the part not
   explained by size and athletic measures) held fixed.
 

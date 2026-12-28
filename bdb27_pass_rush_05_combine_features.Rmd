@@ -31,13 +31,20 @@ will use both. Size (height, weight, arm length), the official 40, vertical and
 broad jump are kept as controls and baselines. Agility drills with a single
 attempt are left out because their reliability is unknown.
 
+**Sample (changed December 27, after the first results were seen):** the game-trait
+sample is limited to true edge rushers, players with at least `min_edge_share` of
+their rushes from an edge alignment. A few DE/OLB rush mostly from inside; they are
+heavier and slower, which made the Combine look more predictive than it is for edge
+rushers. Set `min_edge_share = 0` to get the earlier sample back.
+
 ## 0. Configuration
 
 ```{r config}
 cfg <- list(
   data_dir = "/Users/shanefaberman/Downloads/nfl-big-data-bowl-2027",
   edge_positions = c("DE", "OLB"),
-  udfa_pick = 260        # draft slot assigned to undrafted players
+  udfa_pick = 260,       # draft slot assigned to undrafted players
+  min_edge_share = 0.70  # share of his rushes that must be edge-aligned
 )
 cfg$cache_dir <- file.path(cfg$data_dir, "cache_pass_rush")
 ```
@@ -54,8 +61,8 @@ source("bdb27_pass_rush_helpers.R")
 ## 1. Load
 
 ```{r load}
-for (f in c("combine_inventory.rds", "player_traits.rds")) {
-  if (!file.exists(file.path(cfg$cache_dir, f))) stop("Missing ", f, ". Run steps 3 and 4 first.")
+for (f in c("combine_inventory.rds", "player_traits.rds", "snaps.rds")) {
+  if (!file.exists(file.path(cfg$cache_dir, f))) stop("Missing ", f, ". Run steps 1, 3 and 4 first.")
 }
 inventory <- readRDS(file.path(cfg$cache_dir, "combine_inventory.rds"))
 step3     <- readRDS(file.path(cfg$cache_dir, "player_traits.rds"))
@@ -71,7 +78,21 @@ players <- read_bdb("players.csv",
                       "draft_overall_pick")) %>%
   filter(nfl_position %in% cfg$edge_positions)
 
-trait_ids <- inventory$trait_ids       # players with enough snaps for game traits
+# players with enough snaps for game traits who also rush mostly from the edge
+edge_share <- readRDS(file.path(cfg$cache_dir, "snaps.rds"))$rush %>%
+  group_by(nfl_id) %>%
+  summarise(rushes = n(), edge_share = mean(lined_up_position == "EDGE"), .groups = "drop")
+trait_ids <- intersect(inventory$trait_ids,
+                       edge_share$nfl_id[edge_share$edge_share >= cfg$min_edge_share])
+```
+
+```{r sample-change}
+edge_share %>%
+  filter(nfl_id %in% inventory$trait_ids, edge_share < cfg$min_edge_share) %>%
+  left_join(select(players, nfl_id, display_name, nfl_position), by = "nfl_id") %>%
+  transmute(display_name, nfl_position, rushes, edge_share = round(edge_share, 2)) %>%
+  arrange(edge_share) %>%
+  show_table(caption = "Players left out because they rush mostly from inside")
 ```
 
 ## 2. Tracking features (mean of a player's attempts)
