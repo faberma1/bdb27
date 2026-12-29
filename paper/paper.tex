@@ -1,0 +1,173 @@
+\documentclass[10pt,twocolumn]{article}
+\usepackage[T1]{fontenc}
+\usepackage[letterpaper,top=0.8in,bottom=0.85in,left=0.75in,right=0.75in,columnsep=0.28in]{geometry}
+\usepackage{newtxtext,newtxmath,microtype,graphicx,booktabs,amsmath}
+\usepackage[font=small,labelfont=bf,labelsep=period,skip=5pt]{caption}
+\usepackage[round,authoryear]{natbib}
+\usepackage{titlesec}
+\usepackage[colorlinks,allcolors=black]{hyperref}
+\hypersetup{pdftitle={One Rep Isn't Enough},pdfauthor={Arya Kumar and Shane Faberman}}
+\titleformat{\section}{\normalfont\large\bfseries}{\thesection}{0.6em}{}
+\titlespacing*{\section}{0pt}{1.6ex plus .5ex}{0.7ex}
+\graphicspath{{figures/}}
+\setlength{\bibsep}{2pt}
+\renewcommand{\topfraction}{0.9}\renewcommand{\dbltopfraction}{0.9}
+\renewcommand{\textfraction}{0.07}\renewcommand{\floatpagefraction}{0.8}\renewcommand{\dblfloatpagefraction}{0.8}
+\setcounter{dbltopnumber}{3}\setcounter{topnumber}{3}
+
+\title{\vspace{-2.2em}\bfseries One Rep Isn't Enough:\\What Combine Tracking Can and Can't Say About Edge Rushers}
+\author{Arya Kumar \and Shane Faberman}
+\date{NFL Big Data Bowl 2027}
+
+\begin{document}
+\twocolumn[{\begin{@twocolumnfalse}
+\maketitle
+\vspace{-1.6em}
+\begin{abstract}
+\noindent Combine tracking records how a prospect moves through a drill, not just the time. We ask how far teams can trust those measurements for edge rushers. Across ten drills, a player's top speed in the 40-yard dash is nearly the same on both attempts ($r=0.92$), but no other measurement we could use reaches 0.70. In the pass rush drill, turning repeats at only 0.29: on a second rep, two players swap order 40\% of the time. Drill movement does track in-game movement among 77 defensive linemen, but the correlation falls from 0.36 to 0.12 once weight is held fixed. For 37 edge rushers, drill tracking did not improve predictions of how they rush in games beyond weight, college production and official times. In-game bend is a more promising signal of pressure, though a test on 2026 games did not confirm it. We recommend repeating the pass rush drill on the same side and comparing prospects with others of similar weight.
+\end{abstract}
+\vspace{0.6em}
+\begin{center}\includegraphics[width=0.86\textwidth]{fig1_paths}\end{center}
+\vspace{-0.6em}
+\captionof{figure}{Will Anderson in the pass rush drill and in games. (a) The two Combine reps, run from opposite sides and mirrored to overlap. (b) The first two seconds of 941 edge rushes, 2023--25 (gray), with the average path (blue).}\label{fig:paths}
+\vspace{1.6em}
+\end{@twocolumnfalse}}]
+
+\section{Introduction}
+
+An edge rusher gets about two tracked reps of the pass rush drill at the Combine. Teams then have to decide whether a sharp turn or a quick burst on those reps says something about the player or only about that afternoon. Earlier work found that Combine results say little about later NFL performance \citep{kuzmits2008}. Tracking data could do better, because it measures the movement itself.
+
+A measurement has to pass three tests to be useful. It should repeat when the player does the drill again. It should carry over to games. And what it carries over to should help the defense. We take these in order. Figure~\ref{fig:paths} shows the comparison for Will Anderson, who has the most measured rushes in our sample.
+
+\section{Data and Methods}
+
+\textbf{Drills.} We used 6,307 Combine attempts by 510 players at all positions. From smoothed positions we computed top speed, peak acceleration, peak braking, peak turning (sideways acceleration) and burst time (from 1 to 3 yd/s). Reliability is the correlation between a player's first and second attempts after removing position and draft class. We report the ten drills with at least 20 repeat performers. Braking in the 40 is excluded because it depends on when recording stops.
+
+\begin{figure*}[t]
+\centering\includegraphics[width=\textwidth]{fig2_attempts}
+\caption{First against second attempts. Each point is a player, in standard deviations after removing position and draft class. The dashed line marks perfect agreement.}
+\label{fig:attempts}
+\end{figure*}
+
+\textbf{Games.} We used 2023--25 regular-season tracking. For the drill-to-game comparison, 77 edge and interior linemen with at least 100 plays received a movement score: the average of standardized top speed, acceleration, braking and turning.
+
+\textbf{Edge rushers.} The main sample is 37 players who lined up on the edge for at least 70\% of their rushes. We describe each rush by three traits over its first two seconds: \emph{speed} at one second, \emph{net inside movement}, and \emph{bend}, the peak sideways acceleration beyond what the rusher's speed explains. Traits are adjusted for alignment, down, distance and season, then averaged by player with shrinkage toward the group \citep{bates2015}.
+
+\begin{figure*}[t]
+\centering\includegraphics[width=\textwidth]{fig3_reliability}
+\caption{Reliability of every drill measure, with 95\% bootstrap intervals. The dashed line marks 0.70.}
+\label{fig:reliability}
+\end{figure*}
+
+\textbf{Testing.} We tested four drill features against each trait with weight, college production score and official 10-yard split held fixed, correcting for multiple tests \citep{benjamini1995}. Prediction was scored on players left out of the model.
+
+\section{Which Drill Numbers Repeat?}
+
+Top speed in the 40 is in a class of its own. Its reliability is 0.92 across 375 players, so one run ranks players about as well as two. In the pass rush drill the same measure drops to 0.50, turning to 0.29 and acceleration to 0.11 (Figure~\ref{fig:attempts}). The pattern holds beyond pass rushers: outside the 40, no measure in any drill reaches 0.70 (Figure~\ref{fig:reliability}).
+
+\begin{figure}[t]
+\centering\includegraphics[width=\columnwidth]{fig4_reps}
+\caption{Projected reliability when pass rush reps are averaged. Turning (orange) reaches 0.70 at about six reps.}
+\label{fig:reps}
+\end{figure}
+
+In practice, this means the order of a draft board can depend on which rep a scout watched. Take any two players who ran the pass rush drill. On turning, the one who won the first rep lost the second 40\% of the time; on acceleration, 46\%. A coin flip would give 50\%. For top speed in the 40, it is 13\%. Individual gaps can be large: Chop Robinson reached 8.0 yd/s on one pass rush rep and 6.5 on the other.
+
+\begin{figure*}[t]
+\centering\includegraphics[width=0.95\textwidth]{fig5_weight}
+\caption{Weight and movement for 77 linemen. (a) Heavier players move less in games. (b) Correlation between drill and game movement scores, before and after holding weight fixed; position and draft class are held fixed in both.}
+\label{fig:weight}
+\end{figure*}
+
+\begin{figure*}[t]
+\centering\includegraphics[width=0.95\textwidth]{fig6_effects}
+\caption{Effect of each drill feature on each in-game trait, with 95\% intervals. Weight, college production and the 10-yard split are held fixed (27--28 players).}
+\label{fig:effects}
+\end{figure*}
+
+The design of the drill matters here. Of the 106 players with two pass rush reps, 105 ran them from opposite sides. A low correlation could therefore mean that reps are noisy, or that players turn better one way than the other. Current Combine data cannot separate the two, because almost nobody repeats a side. Either way, one rep does not describe the player.
+
+Averaging helps. By the Spearman--Brown formula \citep{spearman1910,brown1910}, reaching 0.70 would take about three reps for top speed or braking, six for turning (plausible range 3 to 17) and 20 for acceleration (Figure~\ref{fig:reps}).
+
+\section{Do Game Traits Repeat?}
+
+\begin{table}[t]
+\centering\small
+\caption{Correlation between random halves of a player's games (36 edge rushers with enough rushes in each half), with 95\% bootstrap intervals.}
+\label{tab:repeat}
+\begin{tabular}{@{}lcc@{}}
+\toprule
+Trait & All games & Team removed\\
+\midrule
+Speed at 1 s & 0.70 [0.35, 0.88] & 0.46 [$-$0.16, 0.78]\\
+Net inside movement & 0.72 [0.40, 0.89] & 0.37 [$-$0.24, 0.72]\\
+Bend & 0.59 [0.21, 0.82] & 0.24 [$-$0.20, 0.61]\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Drills can only predict a trait that players show consistently. We split each player's games into random halves and compared the averages. All three traits repeat (Table~\ref{tab:repeat}), but the estimates fall once team averages are removed, and the intervals then include zero. Part of what looks like a rusher's style may be the team's scheme. A rusher asked to set the edge or run stunts will move differently from one told to win the corner.
+
+\section{What Carries Over to Games?}
+
+\begin{figure*}[t]
+\centering\includegraphics[width=0.95\textwidth]{fig7_pressure}
+\caption{In-game traits and pressure. (a) Odds ratios from 12,323 rushes, 2023--25, with 95\% intervals. (b) Past bend and 2026 pressure rate for 23 edge rushers; point size shows 2026 snaps. The line is a snap-weighted fit.}
+\label{fig:pressure}
+\end{figure*}
+
+At first, drills look informative. Linemen who move well in the pass rush drill also move well in games ($r=0.36$). But heavier linemen move less in both settings: within position, weight correlates with drill movement at $-0.46$ and with game movement at $-0.57$. With weight held fixed, the pass rush correlation falls to 0.12, and all eight drills shrink toward zero (Figure~\ref{fig:weight}). Much of what the drills appear to reveal, the scale already has.
+
+\begin{table}[t]
+\centering\small
+\caption{Prediction of left-out edge rushers ($R^2$, 27 players). Negative values are worse than guessing the average.}
+\label{tab:pred}
+\begin{tabular}{@{}lcc@{}}
+\toprule
+Trait & Official measures & + Tracking\\
+\midrule
+Speed at 1 s & $-0.03$ & $-0.03$\\
+Net inside movement & $-0.19$ & $-0.40$\\
+Bend & \phantom{$-$}0.26 & \phantom{$-$}0.12\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+The edge rusher models agree. None of the 12 feature--trait effects is distinguishable from zero (Figure~\ref{fig:effects}). Adding the four features to weight, production and official times did not improve prediction for any trait (Table~\ref{tab:pred}).
+
+One link came close. With only weight and production held fixed, more total turning in the pass rush drill went with \emph{less} inside movement in games (corrected $p=0.09$, 37 players). It weakened mainly because nine players have no official split. The intervals are wide, so moderate effects remain possible.
+
+\section{Do the Traits Matter?}
+
+We modeled pressure on each rush using each trait measured in the player's \emph{other} games, so a rush never predicts itself. One standard deviation more inside movement went with 19\% higher odds of pressure ($p=0.001$), and more bend with 15\% ($p=0.011$). For bend, that is about 1.5 extra pressures per 100 rushes on a base rate of 11. Speed at one second showed no clear link, possibly because getting upfield fast only helps if the rusher can then turn toward the quarterback. Removing team averages erased the inside-movement effect but left most of the bend effect (Figure~\ref{fig:pressure}a).
+
+Bend was therefore the trait to test on new data. Before looking at 2026 results, we fixed a plan: correlate 2023--25 bend with public 2026 pressure rates through Week 16, holding weight fixed. The correlation was 0.37 (95\% interval $-0.06$ to 0.69, $p=0.08$, 23 players). The direction matched, but the test did not confirm the effect, and removing team averages cut it to 0.16.
+
+\section{Recommendations}
+
+\begin{enumerate}\setlength{\itemsep}{1pt}\setlength{\parskip}{0pt}
+\item \textbf{Repeat the same side.} Three pass rush reps per side would give the six we estimate turning needs, and would show whether differences between reps are noise or a weaker side.
+\item \textbf{Trust one 40 for top speed, and little else.} Do not rank prospects on acceleration or turning from one or two reps.
+\item \textbf{Compare within weight.} A 245-pound rusher should out-move a 275-pound one. The useful question is whether a prospect moves better than others of the same size.
+\item \textbf{Scout bend from games.} It repeats across games and is our best lead on pressure, but it should not yet drive a decision by itself.
+\end{enumerate}
+
+\section{Limitations}
+
+The edge sample is small and includes only players who earned NFL snaps, which can hide relationships that exist among all prospects. The associations are not causal: pressure also depends on coverage, blockers and time to throw. Several choices were made after seeing early results, including the 70\% edge cutoff and the use of the 10-yard split as a control, and the drill reliability and weight analyses were exploratory. We also looked for effects of weather, turf, four-bag turn time and near-miss sacks and found nothing reliable, so the bend result is one of many we examined. We corrected the 2026 test once, after finding that games with missing pressure counts had been scored as zero.
+
+\section{Conclusion}
+
+Combine tracking measures straight-line speed very well. For the movements that define an edge rusher, the Combine currently collects too few comparable reps to tell players apart. That can be fixed with a few more reps, repeated on the same side.
+
+\begin{thebibliography}{9}\footnotesize
+\bibitem[Bates et~al.(2015)]{bates2015} Bates, D., M\"achler, M., Bolker, B., and Walker, S. (2015). Fitting linear mixed-effects models using lme4. \emph{Journal of Statistical Software}, 67(1), 1--48.
+\bibitem[Benjamini and Hochberg(1995)]{benjamini1995} Benjamini, Y. and Hochberg, Y. (1995). Controlling the false discovery rate: a practical and powerful approach to multiple testing. \emph{Journal of the Royal Statistical Society, Series B}, 57(1), 289--300.
+\bibitem[Brown(1910)]{brown1910} Brown, W. (1910). Some experimental results in the correlation of mental abilities. \emph{British Journal of Psychology}, 3(3), 296--322.
+\bibitem[Kuzmits and Adams(2008)]{kuzmits2008} Kuzmits, F.~E. and Adams, A.~J. (2008). The NFL Combine: does it predict performance in the National Football League? \emph{Journal of Strength and Conditioning Research}, 22(6), 1721--1727.
+\bibitem[Spearman(1910)]{spearman1910} Spearman, C. (1910). Correlation calculated from faulty data. \emph{British Journal of Psychology}, 3(3), 271--295.
+\end{thebibliography}
+
+\vspace{4pt}\noindent{\footnotesize\textbf{Data and code.} Tracking data: NFL Big Data Bowl 2027. Public 2026 pressure counts: Pro Football Reference. Code: \href{https://github.com/faberma1/bdb27}{github.com/faberma1/bdb27}.}
+
+\end{document}
