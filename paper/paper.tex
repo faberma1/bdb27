@@ -3,14 +3,12 @@
 \usepackage[letterpaper,top=0.8in,bottom=0.85in,left=0.75in,right=0.75in,columnsep=0.28in]{geometry}
 \usepackage{newtxtext,newtxmath,microtype,graphicx,booktabs,amsmath}
 \usepackage[font=small,labelfont=bf,labelsep=period,skip=5pt]{caption}
-\usepackage[round,authoryear]{natbib}
 \usepackage{titlesec}
 \usepackage[colorlinks,allcolors=black]{hyperref}
 \hypersetup{pdftitle={One Rep Isn't Enough},pdfauthor={Arya Kumar and Shane Faberman}}
 \titleformat{\section}{\normalfont\large\bfseries}{\thesection}{0.6em}{}
 \titlespacing*{\section}{0pt}{1.6ex plus .5ex}{0.7ex}
 \graphicspath{{figures/}}
-\setlength{\bibsep}{2pt}
 \renewcommand{\topfraction}{0.9}\renewcommand{\dbltopfraction}{0.9}
 \renewcommand{\textfraction}{0.07}\renewcommand{\floatpagefraction}{0.8}\renewcommand{\dblfloatpagefraction}{0.8}
 \setcounter{dbltopnumber}{3}\setcounter{topnumber}{3}
@@ -35,7 +33,7 @@
 
 \section{Introduction}
 
-An edge rusher gets about two tracked reps of the pass rush drill at the Combine. Teams then have to decide whether a sharp turn or a quick burst on those reps says something about the player or only about that afternoon. Earlier work found that Combine results say little about later NFL performance \citep{kuzmits2008}. Tracking data could do better, because it measures the movement itself.
+An edge rusher gets about two tracked reps of the pass rush drill at the Combine. Teams then have to decide whether a sharp turn or a quick burst on those reps says something about the player or only about that afternoon. Earlier work by Kuzmits and Adams (2008) found that Combine results say little about later NFL performance. Tracking data could do better, because it measures the movement itself.
 
 A measurement has to pass three tests to be useful. It should repeat when the player does the drill again. It should carry over to games. And what it carries over to should help the defense. We take these in order. Figure~\ref{fig:paths} shows the comparison for Will Anderson, who has the most measured rushes in our sample.
 
@@ -51,7 +49,7 @@ A measurement has to pass three tests to be useful. It should repeat when the pl
 
 \textbf{Games.} We used 2023--25 regular-season tracking. For the drill-to-game comparison, 77 edge and interior linemen with at least 100 plays received a movement score: the average of standardized top speed, acceleration, braking and turning.
 
-\textbf{Edge rushers.} The main sample is 37 players who lined up on the edge for at least 70\% of their rushes. We describe each rush by three traits over its first two seconds: \emph{speed} at one second, \emph{net inside movement}, and \emph{bend}, the peak sideways acceleration beyond what the rusher's speed explains. Traits are adjusted for alignment, down, distance and season, then averaged by player with shrinkage toward the group \citep{bates2015}.
+\textbf{Edge rushers.} The main sample is 37 players who lined up on the edge for at least 70\% of their rushes. We describe each rush by three traits over its first two seconds: \emph{speed} at one second, \emph{net inside movement}, and \emph{bend}, the peak sideways acceleration beyond what the rusher's speed explains. Traits are adjusted for alignment, down, distance and season, then averaged by player with shrinkage toward the group.
 
 \begin{figure*}[t]
 \centering\includegraphics[width=\textwidth]{fig3_reliability}
@@ -59,7 +57,7 @@ A measurement has to pass three tests to be useful. It should repeat when the pl
 \label{fig:reliability}
 \end{figure*}
 
-\textbf{Testing.} We tested four drill features against each trait with weight, college production score and official 10-yard split held fixed, correcting for multiple tests \citep{benjamini1995}. Prediction was scored on players left out of the model.
+\textbf{Testing.} We tested four drill features against each trait with weight, college production score and official 10-yard split held fixed, correcting for multiple tests (Benjamini--Hochberg). Prediction was scored on players left out of the model.
 
 \section{Which Drill Numbers Repeat?}
 
@@ -87,7 +85,7 @@ In practice, this means the order of a draft board can depend on which rep a sco
 
 The design of the drill matters here. Of the 106 players with two pass rush reps, 105 ran them from opposite sides. A low correlation could therefore mean that reps are noisy, or that players turn better one way than the other. Current Combine data cannot separate the two, because almost nobody repeats a side. Either way, one rep does not describe the player.
 
-Averaging helps. By the Spearman--Brown formula \citep{spearman1910,brown1910}, reaching 0.70 would take about three reps for top speed or braking, six for turning (plausible range 3 to 17) and 20 for acceleration (Figure~\ref{fig:reps}).
+Averaging helps. By the Spearman--Brown formula, reaching 0.70 would take about three reps for top speed or braking, six for turning (plausible range 3 to 17) and 20 for acceleration (Figure~\ref{fig:reps}).
 
 \section{Do Game Traits Repeat?}
 
@@ -159,14 +157,6 @@ The edge sample is small and includes only players who earned NFL snaps, which c
 \section{Conclusion}
 
 Combine tracking measures straight-line speed very well. For the movements that define an edge rusher, the Combine currently collects too few comparable reps to tell players apart. That can be fixed with a few more reps, repeated on the same side.
-
-\begin{thebibliography}{9}\footnotesize
-\bibitem[Bates et~al.(2015)]{bates2015} Bates, D., M\"achler, M., Bolker, B., and Walker, S. (2015). Fitting linear mixed-effects models using lme4. \emph{Journal of Statistical Software}, 67(1), 1--48.
-\bibitem[Benjamini and Hochberg(1995)]{benjamini1995} Benjamini, Y. and Hochberg, Y. (1995). Controlling the false discovery rate: a practical and powerful approach to multiple testing. \emph{Journal of the Royal Statistical Society, Series B}, 57(1), 289--300.
-\bibitem[Brown(1910)]{brown1910} Brown, W. (1910). Some experimental results in the correlation of mental abilities. \emph{British Journal of Psychology}, 3(3), 296--322.
-\bibitem[Kuzmits and Adams(2008)]{kuzmits2008} Kuzmits, F.~E. and Adams, A.~J. (2008). The NFL Combine: does it predict performance in the National Football League? \emph{Journal of Strength and Conditioning Research}, 22(6), 1721--1727.
-\bibitem[Spearman(1910)]{spearman1910} Spearman, C. (1910). Correlation calculated from faulty data. \emph{British Journal of Psychology}, 3(3), 271--295.
-\end{thebibliography}
 
 \vspace{4pt}\noindent{\footnotesize\textbf{Data and code.} Tracking data: NFL Big Data Bowl 2027. Public 2026 pressure counts: Pro Football Reference. Code: \href{https://github.com/faberma1/bdb27}{github.com/faberma1/bdb27}.}
 
