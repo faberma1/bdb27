@@ -1,0 +1,445 @@
+---
+title: "BDB 2027 Pass Rush, Step 8: Which Drill Numbers Repeat, and What Does Weight Explain?"
+output: pdf_document
+header-includes:
+  - \usepackage{longtable}
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE)
+```
+
+## Purpose
+
+Two questions about the Combine tracking:
+
+1. **Reliability.** If a player runs a drill twice, do the two attempts give the same
+   number? This uses every position.
+2. **Weight.** Defensive linemen who move well in drills also move well in games. How
+   much of that link is just weight? This uses edge and interior linemen, because the
+   link needs more players than the edge group alone has.
+
+These analyses were first run as exploration scripts, after other results had been
+seen. They describe the data; they are not preset tests.
+
+**Measures**, all computed from position (x, y) with 3-frame smoothing, the same way in
+drills and games: top speed, peak acceleration, peak braking, peak turning (sideways
+acceleration) and, in drills only, burst time (from 1 to 3 yards per second).
+
+Braking in the 40-yard dash is computed but not interpreted: it depends on where the
+recording stops after the finish line.
+
+## 0. Configuration
+
+```{r config}
+# the first folder that exists is used, so the notebook runs on both machines
+data_dirs <- c("/Users/shanefaberman/Downloads/nfl-big-data-bowl-2027",
+               "/Users/aryakumar/Documents/BigDataBowl2027/nfl-big-data-bowl-2027")
+cfg <- list(
+  data_dir = data_dirs[dir.exists(data_dirs)][1],
+  min_frames = 15,        # frames needed in a drill attempt (1.5 seconds)
+  max_gap = 0.35,         # longest allowed gap between frames, seconds
+  min_pairs = 20,         # players with two attempts needed to report a drill
+  target = 0.70,          # reliability wanted
+  min_plays = 100,        # game plays needed per lineman
+  min_drill_players = 40, # linemen needed to report a drill's link to games
+  n_boot = 2000,
+  n_shuffle = 2000,
+  fig_dir = NULL,         # set to a folder to also save the figures as PNG files
+  seed = 2027
+)
+cfg$cache_dir <- file.path(cfg$data_dir, "cache_pass_rush")
+set.seed(cfg$seed)
+```
+
+```{r libraries}
+library(data.table)
+library(dplyr)
+library(tidyr)
+library(knitr)
+library(ggplot2)
+
+source("bdb27_pass_rush_helpers.R")
+
+measures <- c(top_speed = "Top speed", peak_accel = "Peak acceleration",
+              peak_brake = "Peak braking", peak_turn = "Peak turning",
+              burst_time = "Burst time")
+drill_names <- c(
+  FORTY_YARD_DASH = "40-yard dash", PASS_RUSH_DRILL = "Pass rush",
+  RUN_THE_HOOP_DRILL = "Run the hoop", FOUR_BAG_AGILITY_DRILL = "Four-bag agility",
+  RUN_AND_CLUB_DRILL = "Run and club", BODY_CONTROL_DRILL = "Body control",
+  BACK_PEDAL_AND_REACT = "Backpedal and react",
+  FRONT_START_WAVE_DRILL_AND_LATERAL_REACTION = "Wave and lateral reaction",
+  BACK_PEDAL_AND_TRANSITION_45_DEGREE_REACTION = "Backpedal, 45-degree break",
+  CORNER_ROUTE = "Corner route", GAUNTLET_DRILL = "Gauntlet", LINE_DRILL = "Line drill",
+  PASS_RUSH_DROP = "Pass rush drop", SHORT_SHUTTLE = "Short shuttle",
+  SHORT_ZONE_BREAKS = "Short zone breaks", THREE_CONE_DRILL = "3-cone")
+nice_drill <- function(d) unname(ifelse(d %in% names(drill_names), drill_names[d], d))
+
+blue <- "#257de0"; orange <- "#f47230"; ink <- "#191919"; muted <- "#666666"
+theme_bdb <- function() {
+  theme_minimal(base_size = 10) +
+    theme(panel.grid.minor = element_blank(), panel.grid.major = element_line(colour = "#ebebeb"),
+          axis.text = element_text(colour = muted), axis.title = element_text(colour = muted),
+          plot.title = element_text(colour = ink, face = "bold"),
+          plot.subtitle = element_text(colour = muted), strip.text = element_text(colour = ink, hjust = 0),
+          plot.title.position = "plot", legend.position = "top", legend.justification = "left")
+}
+show_figure <- function(plot, name, width, height) {
+  if (!is.null(cfg$fig_dir)) {
+    dir.create(cfg$fig_dir, showWarnings = FALSE, recursive = TRUE)
+    ggsave(file.path(cfg$fig_dir, paste0(name, ".png")), plot, width = width, height = height,
+           dpi = 200, bg = "white")
+  }
+  plot
+}
+```
+
+## 1. Measure every drill attempt
+
+```{r attempts}
+as_seconds <- function(x) {
+  if (inherits(x, "POSIXct")) return(as.numeric(x))
+  as.numeric(as.POSIXct(sub("Z$", "", sub("T", " ", x)), format = "%Y-%m-%d %H:%M:%OS", tz = "UTC"))
+}
+
+# centred 3-frame average; an end frame averages the two frames it has
+roll3 <- function(v) rowMeans(cbind(c(NA, v[-length(v)]), v, c(v[-1], NA)), na.rm = TRUE)
+
+# derivative that allows uneven spacing (second order inside, first order at the ends)
+slope <- function(v, t) {
+  n <- length(v); h <- diff(t); g <- diff(v) / h
+  c(g[1], (h[-1] * g[-(n - 1)] + h[-(n - 1)] * g[-1]) / (h[-1] + h[-(n - 1)]), g[n - 1])
+}
+
+measure_attempt <- function(x, y, sec) {
+  t <- round(sec - sec[1], 3); n <- length(t)
+  if (n < cfg$min_frames || max(diff(t)) > cfg$max_gap) {   # too short or broken: dropped below
+    return(list(top_speed = NA_real_, peak_accel = NA_real_, peak_brake = NA_real_,
+                peak_turn = NA_real_, burst_time = NA_real_))
+  }
+  vx <- slope(roll3(x), t); vy <- slope(roll3(y), t); s <- sqrt(vx^2 + vy^2)
+  ax <- slope(vx, t); ay <- slope(vy, t); moving <- s > 1
+  along <- roll3(ifelse(moving, (vx * ax + vy * ay) / pmax(s, 1), 0))
+  side  <- roll3(ifelse(moving, abs(vx * ay - vy * ax) / pmax(s, 1), 0))
+  inner <- 3:(n - 2)
+  burst <- NA_real_
+  fast <- which(s >= 3)[1]
+  if (!is.na(fast) && fast > 1) {
+    slow <- which(s[seq_len(fast - 1)] < 1)
+    cross <- function(i, v) t[i] + (v - s[i]) / (s[i + 1] - s[i]) * (t[i + 1] - t[i])
+    if (length(slow)) burst <- cross(fast - 1, 3) - cross(max(slow), 1)
+  }
+  list(top_speed = max(s), peak_accel = max(along), peak_brake = -min(along[inner]),
+       peak_turn = max(side[inner]), burst_time = burst)
+}
+
+group_of <- c(DE = "EDGE", OLB = "EDGE", DT = "IDL", NT = "IDL", CB = "DB", SS = "DB", FS = "DB",
+              DB = "DB", ILB = "DB", MLB = "DB", G = "OL", T = "OL", C = "OL", WR = "WR",
+              RB = "WR", TE = "TE", FB = "TE")
+players <- read_bdb("players.csv", c("nfl_id", "display_name", "nfl_position", "draft_year"))
+
+drills <- as.data.table(read_bdb("combine_tracking.csv",
+  c("draft_year", "event_id", "nfl_id", "entity_type", "time", "drill_name", "x", "y")))
+drills <- drills[entity_type == "PLAYER"]
+drills[, sec := as_seconds(time)]
+stopifnot(!anyNA(drills$sec))
+setorder(drills, drill_name, event_id, nfl_id, sec)
+
+attempts <- drills[, c(list(draft_year = draft_year[1], start = sec[1],
+                            signature = round(sum(x) + sum(y), 3)),
+                       measure_attempt(x, y, sec)),
+                   by = .(drill_name, event_id, nfl_id)]
+# the same recording is sometimes stored twice
+attempts <- unique(attempts[!is.na(top_speed)], by = c("drill_name", "nfl_id", "signature"))
+attempts[, position := coalesce(unname(group_of[players$nfl_position[match(nfl_id, players$nfl_id)]]), "none")]
+setorder(attempts, drill_name, nfl_id, start)
+attempts[, order := seq_len(.N), by = .(drill_name, nfl_id)]
+
+attempts %>%
+  summarise(attempts = n(), players = n_distinct(nfl_id), drills = n_distinct(drill_name)) %>%
+  show_table(caption = "Usable drill attempts, all positions")
+```
+
+## 2. Do two attempts agree?
+
+The correlation between a player's first and second attempts, after position group and
+draft class are removed from each. A value of 1 means the drill ranks players the same
+way both times; 0 means the second attempt says nothing about the first. Intervals are
+from resampling players.
+
+```{r reliability}
+two <- attempts[order <= 2]
+two <- two[, if (.N == 2) .SD, by = .(drill_name, nfl_id)]
+two <- two[drill_name %in% two[, .(n = uniqueN(nfl_id)), by = drill_name][n >= cfg$min_pairs, drill_name]]
+
+pair_reliability <- function(d, m) {
+  w <- merge(d[order == 1, c("nfl_id", "position", "draft_year", m), with = FALSE],
+             d[order == 2, c("nfl_id", m), with = FALSE], by = "nfl_id", suffixes = c("_1", "_2"))
+  w <- w[complete.cases(w)]
+  X <- model.matrix(reformulate(c("1", c("position", "draft_year")[
+    c(uniqueN(w$position) > 1, uniqueN(w$draft_year) > 1)])),
+    transform(w, position = factor(position), draft_year = factor(draft_year)))
+  r <- lapply(paste0(m, "_", 1:2), function(v) {
+    e <- lm.fit(X, w[[v]])$residuals
+    pmin(pmax(e, quantile(e, .005)), quantile(e, .995))   # limit a few extreme readings
+  })
+  boot <- replicate(cfg$n_boot, { i <- sample(nrow(w), replace = TRUE); cor(r[[1]][i], r[[2]][i]) })
+  data.table(measure = m, players = nrow(w), r = cor(r[[1]], r[[2]]),
+             low = quantile(boot, .025), high = quantile(boot, .975))
+}
+
+reps_for <- function(r) ifelse(r <= 0, Inf, ceiling(cfg$target / (1 - cfg$target) * (1 - r) / r))
+
+reliability <- two[, rbindlist(lapply(names(measures), function(m) pair_reliability(copy(.SD), m))),
+                   by = drill_name, .SDcols = setdiff(names(two), "drill_name")]
+reliability[, reps := reps_for(r)]
+
+reliability %>%
+  mutate(drill = nice_drill(drill_name),
+         cell = sprintf("%.2f [%.2f, %.2f]", r, low, high)) %>%
+  select(drill, measure, cell) %>%
+  pivot_wider(names_from = measure, values_from = cell) %>%
+  show_table(caption = "Attempt 1 vs. attempt 2 correlation, with 95% interval")
+```
+
+```{r fig-reliability, fig.width=9, fig.height=4.4}
+drill_order <- nice_drill(reliability[measure == "top_speed"][order(r), drill_name])
+rel_plot <- reliability %>%
+  filter(!(drill_name == "FORTY_YARD_DASH" & measure == "peak_brake")) %>%
+  mutate(key = drill_name == "FORTY_YARD_DASH" & measure == "top_speed",
+         measure = factor(measures[measure], levels = measures),
+         drill = factor(nice_drill(drill_name), levels = drill_order))
+p_rel <- ggplot(rel_plot, aes(r, drill, colour = key)) +
+  geom_vline(xintercept = 0, colour = muted, linewidth = 0.3) +
+  geom_linerange(aes(xmin = low, xmax = high), linewidth = 0.7, alpha = 0.55) +
+  geom_point(size = 2.4) +
+  geom_text(data = filter(rel_plot, key), aes(label = sprintf("%.2f", r)), vjust = -0.9, size = 3.2, colour = ink) +
+  facet_wrap(~ measure, nrow = 1) +
+  scale_colour_manual(values = c(`FALSE` = blue, `TRUE` = orange), guide = "none") +
+  scale_x_continuous(breaks = c(0, .5, 1), limits = c(-.55, 1.05)) +
+  labs(title = "Top speed in the 40 repeats far better than any other drill number",
+       subtitle = "Correlation between a player's first and second attempts, position and draft class removed (95% interval)",
+       caption = "Braking in the 40 is left out because it depends on where the recording stops.",
+       x = "Correlation between attempts", y = NULL) +
+  theme_bdb()
+show_figure(p_rel, "fig2_drill_reliability", 9, 4.4)
+```
+
+### How many attempts would be enough?
+
+The Spearman-Brown formula turns the agreement between two single attempts into the
+number of attempts whose average would reach the target. The range uses the ends of the
+interval above. "No limit" means the interval includes zero agreement.
+
+```{r fig-reps, fig.width=7.5, fig.height=3}
+reps <- reliability %>%
+  filter(drill_name == "PASS_RUSH_DRILL") %>%
+  mutate(fewest = reps_for(high), most = reps_for(low),
+         label = ifelse(is.finite(most), sprintf("%.0f (range %.0f to %.0f)", reps, fewest, most),
+                        sprintf("%.0f (at least %.0f, no upper limit)", reps, fewest)),
+         name = reorder(measures[measure], -reps))
+reps %>% transmute(measure = measures[measure], players, r = round(r, 2), reps, fewest, most) %>%
+  show_table(caption = "Pass rush drill attempts needed for 0.70 reliability")
+
+p_reps <- ggplot(reps, aes(reps, name)) +
+  geom_col(width = 0.55, fill = blue) +
+  geom_text(aes(label = label), hjust = -0.04, size = 3.2, colour = ink) +
+  scale_x_continuous(limits = c(0, max(reps$reps) * 1.5), expand = expansion(c(0, 0))) +
+  labs(title = "One or two pass rush reps are not enough for most measures",
+       subtitle = "Estimated attempts needed for the average to reach 0.70 reliability",
+       x = "Attempts", y = NULL) +
+  theme_bdb() + theme(panel.grid.major.y = element_blank())
+show_figure(p_reps, "fig3_reps_needed", 7.5, 3)
+```
+
+## 3. The same measures in games
+
+Every regular-season play for defensive linemen, whatever the call. Each measure is the
+player's peak on the play. The first run reads the three game tracking files and saves
+the result in the cache folder; later runs read the cache.
+
+```{r game-movement}
+linemen <- players$nfl_id[players$nfl_position %in% c("DE", "OLB", "DT", "NT")]
+game_file <- file.path(cfg$cache_dir, "dl_game_movement.rds")
+
+measure_season <- function(year, reg_games) {
+  t <- fread(file.path(cfg$data_dir, sprintf("game_tracking_%d.csv", year)),
+             select = c(keys, "time", "x", "y"), na.strings = c("", "NA"), showProgress = FALSE)
+  t <- t[nfl_id %in% linemen & game_id %in% reg_games]
+  t[, sec := as_seconds(time)]
+  stopifnot(!anyNA(t$sec))
+  setorder(t, game_id, play_id, nfl_id, sec)
+  t[, g := rleid(game_id, play_id, nfl_id)]
+  prev <- function(v) shift(v, 1); nxt <- function(v) shift(v, -1)
+  # frames with a neighbour 0.1 s away on both sides
+  ok <- with(t, prev(g) == g & nxt(g) == g & abs(nxt(sec) - prev(sec) - 0.2) < 0.05)
+  ok[is.na(ok)] <- FALSE
+  keep <- function(v) { v[!ok] <- NA; v }
+  smooth <- function(v) keep((prev(v) + v + nxt(v)) / 3)
+  rate <- function(v) keep((nxt(v) - prev(v)) / 0.2)
+  vx <- rate(smooth(t$x)); vy <- rate(smooth(t$y)); s <- sqrt(vx^2 + vy^2)
+  ax <- rate(vx); ay <- rate(vy)
+  along <- smooth(ifelse(s > 1, (vx * ax + vy * ay) / pmax(s, 1), 0 * ax))
+  side  <- smooth(ifelse(s > 1, abs(vx * ay - vy * ax) / pmax(s, 1), 0 * ax))
+  top <- function(v) if (all(is.na(v))) NA_real_ else max(v, na.rm = TRUE)
+  out <- data.table(t[, ..keys], s, along, side)[
+    , .(top_speed = top(s), peak_accel = top(along), peak_brake = top(-along),
+        peak_turn = top(side), frames = .N), by = keys]
+  out[frames >= 20 & top_speed < 13][, season := year]
+}
+
+if (file.exists(game_file)) {
+  game_moves <- readRDS(game_file)
+} else {
+  games <- read_bdb("games.csv", c("game_id", "season_type"))
+  game_moves <- rbindlist(lapply(2023:2025, measure_season,
+                                 reg_games = games$game_id[games$season_type == "REG"]))
+  saveRDS(game_moves, game_file)
+}
+
+shared <- setdiff(names(measures), "burst_time")
+enough <- game_moves[, .N, by = nfl_id][N >= cfg$min_plays, nfl_id]
+in_games <- game_moves[nfl_id %in% enough,
+  .(plays = .N, top_speed = quantile(top_speed, .9, na.rm = TRUE),
+    peak_accel = median(peak_accel, na.rm = TRUE), peak_brake = median(peak_brake, na.rm = TRUE),
+    peak_turn = median(peak_turn, na.rm = TRUE)), by = nfl_id]
+
+score <- function(d) rowMeans(scale(as.matrix(as.data.frame(d)[shared])))  # average z-score of the four measures
+
+official <- read_bdb("combine_results.csv", c("nfl_id", "combine_weight", "forty", "ten_yd_split")) %>%
+  distinct(nfl_id, .keep_all = TRUE)
+linemen_data <- tibble(nfl_id = in_games$nfl_id, plays = in_games$plays, game_score = score(in_games)) %>%
+  left_join(players, by = "nfl_id") %>%
+  left_join(official, by = "nfl_id") %>%
+  mutate(spot = ifelse(nfl_position %in% c("DT", "NT"), "IDL", nfl_position),
+         side = ifelse(spot == "IDL", "Interior", "Edge"),
+         spot = factor(spot), class = factor(draft_year))
+
+linemen_data %>% group_by(side) %>%
+  summarise(players = n(), median_plays = median(plays), with_weight = sum(!is.na(combine_weight)),
+            with_split = sum(!is.na(ten_yd_split))) %>%
+  show_table(caption = "Linemen with at least 100 tracked plays")
+```
+
+## 4. How much is weight?
+
+Position (DE, OLB, interior) and draft class are held fixed throughout. The p-values
+come from shuffling players.
+
+```{r partial}
+partial_cor <- function(d, x, y, controls) {
+  d <- droplevels(d[complete.cases(d[, c(x, y, controls)]), ])
+  controls <- controls[sapply(controls, function(v) n_distinct(d[[v]]) > 1)]
+  X <- model.matrix(reformulate(c("1", controls)), d)
+  a <- lm.fit(X, d[[x]])$residuals; b <- lm.fit(X, d[[y]])$residuals
+  r <- cor(a, b)
+  null <- replicate(cfg$n_shuffle, cor(sample(a), b))
+  tibble(players = nrow(d), r = r, p = (1 + sum(abs(null) >= abs(r))) / (cfg$n_shuffle + 1))
+}
+base <- c("spot", "class")
+
+weight_link <- partial_cor(linemen_data, "combine_weight", "game_score", base)
+weight_link %>% mutate(r = round(r, 2), p = signif(p, 2)) %>%
+  show_table(caption = "Weight vs. in-game movement")
+```
+
+```{r fig-weight, fig.width=7.5, fig.height=4.2}
+p_weight <- ggplot(linemen_data, aes(combine_weight, game_score, colour = side)) +
+  geom_smooth(method = "lm", formula = y ~ x, se = FALSE, linewidth = 0.8) +
+  geom_point(size = 2, alpha = 0.8) +
+  scale_colour_manual(values = c(Edge = blue, Interior = orange), name = NULL) +
+  labs(title = "Heavier linemen move less in games",
+       subtitle = sprintf("%d linemen; correlation %.2f with position and draft class held fixed",
+                          weight_link$players, weight_link$r),
+       x = "Combine weight (lb)", y = "In-game movement score") +
+  theme_bdb()
+show_figure(p_weight, "fig5_weight", 7.5, 4.2)
+```
+
+The movement score is the average of four standardized game measures: top speed (90th
+percentile over plays) and typical peak acceleration, braking and turning (medians).
+Each drill gets the same kind of score, from the average of a player's attempts.
+
+```{r drill-links}
+drill_scores <- attempts[nfl_id %in% linemen_data$nfl_id,
+                         lapply(.SD, mean), by = .(drill_name, nfl_id), .SDcols = shared]
+drill_scores <- drill_scores[, if (.N >= cfg$min_drill_players) .SD, by = drill_name]
+drill_scores[, drill_score := score(.SD), by = drill_name, .SDcols = shared]
+
+links <- bind_rows(lapply(unique(drill_scores$drill_name), function(dn) {
+  d <- inner_join(linemen_data, as.data.frame(drill_scores[drill_name == dn, .(nfl_id, drill_score)]), by = "nfl_id")
+  bind_rows(`Before weight` = partial_cor(d, "drill_score", "game_score", base),
+            `Weight held fixed` = partial_cor(d, "drill_score", "game_score", c(base, "combine_weight")),
+            .id = "model") %>% mutate(drill_name = dn)
+})) %>%
+  group_by(model) %>% mutate(q = p.adjust(p, "BH")) %>% ungroup()
+
+links %>% mutate(drill = nice_drill(drill_name), r = round(r, 2), p = signif(p, 2), q = signif(q, 2)) %>%
+  select(drill, model, players, r, p, q) %>%
+  show_table(caption = "Drill movement vs. in-game movement (q corrects across drills)")
+```
+
+```{r fig-links, fig.width=7.5, fig.height=3.8}
+link_order <- links %>% filter(model == "Before weight") %>% arrange(r) %>% pull(drill_name)
+link_plot <- links %>%
+  mutate(drill = factor(nice_drill(drill_name), levels = nice_drill(link_order)))
+p_links <- ggplot(link_plot, aes(r, drill)) +
+  geom_vline(xintercept = 0, colour = muted, linewidth = 0.3) +
+  geom_line(aes(group = drill), colour = "#c4c4c4", linewidth = 1) +
+  geom_point(aes(colour = model), size = 3) +
+  scale_colour_manual(values = c(`Before weight` = blue, `Weight held fixed` = orange), name = NULL) +
+  scale_x_continuous(limits = c(-.1, .5)) +
+  labs(title = "Holding weight fixed shrinks every drill's link to game movement",
+       subtitle = "Correlation between drill and in-game movement scores, position and draft class held fixed",
+       x = "Correlation", y = NULL) +
+  theme_bdb() + theme(panel.grid.major.y = element_blank())
+show_figure(p_links, "fig6_links_before_after_weight", 7.5, 3.8)
+```
+
+## 5. Does the pass rush drill help predict new players?
+
+Leave-one-player-out prediction of the in-game movement score. Every number is the share
+of error removed compared with a model that knows only position and draft class. The last
+row holds the official 10-yard split fixed too, as the other steps do.
+
+```{r prediction}
+rush_drill <- inner_join(linemen_data,
+  as.data.frame(drill_scores[drill_name == "PASS_RUSH_DRILL", .(nfl_id, drill_score)]), by = "nfl_id")
+
+loo_error <- function(d, terms) {
+  X <- model.matrix(reformulate(terms), d); y <- d$game_score
+  sum(sapply(seq_len(nrow(d)), function(i) {
+    b <- lm.fit(X[-i, , drop = FALSE], y[-i])$coefficients; b[is.na(b)] <- 0
+    (y[i] - sum(X[i, ] * b))^2
+  }))
+}
+bind_rows(lapply(list("weight" = "combine_weight", "weight + official 40" = c("combine_weight", "forty"),
+                      "weight + official 40 + 10-yard split" = c("combine_weight", "forty", "ten_yd_split")),
+  function(add) {
+    d <- droplevels(rush_drill[complete.cases(rush_drill[, c("drill_score", add)]), ])
+    e0 <- loo_error(d, base)
+    tibble(players = nrow(d), without_drill = 1 - loo_error(d, c(base, add)) / e0,
+           with_drill = 1 - loo_error(d, c(base, add, "drill_score")) / e0)
+  }), .id = "controls") %>%
+  mutate(across(c(without_drill, with_drill), ~ round(.x, 3))) %>%
+  show_table(caption = "Held-out error removed, without and with the pass rush drill")
+
+bind_rows(lapply(split(rush_drill, rush_drill$side), function(d)
+  partial_cor(d, "drill_score", "game_score", c(base, "combine_weight"))), .id = "side") %>%
+  mutate(r = round(r, 2), p = signif(p, 2)) %>%
+  show_table(caption = "Pass rush drill link by position, weight held fixed")
+```
+
+## 6. Reading the results
+
+- A single 40 is enough to rank top speed. Most other single-attempt drill numbers are
+  not dependable, and peak acceleration is the weakest.
+- The link between drill and game movement is mostly weight. A small link beyond weight
+  could still exist: with this many players, only a fairly large one would show up.
+- The linemen here earned at least 100 tracked plays, so they are not a random sample of
+  Combine players.
+
+```{r session}
+sessionInfo()
+```

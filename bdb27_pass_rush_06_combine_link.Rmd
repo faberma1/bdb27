@@ -18,16 +18,27 @@ step 3. Everything below was fixed before looking at any result:
 - **Responses:** speed at 1 second (primary), net movement toward center, and bend
   beyond what his speed explains (exploratory). Each is the player's shrunken
   average (BLUP) after alignment, down, distance and season are removed.
-- **Features:** the five from step 5, each tested alone, then with weight held fixed.
+- **Features:** the four tracking features from step 5, each tested alone, with weight
+  held fixed, with weight and college production held fixed, and with all the controls
+  held fixed (weight, college production and the official 10-yard split).
 - **Two ways to test.** *Two-stage*: regress the player-level BLUP on the feature.
   *One-stage*: a mixed model on every snap with the feature as a player-level
   predictor and the snap-level controls included. They should agree in sign and
   significance; their coefficients differ in size because the BLUP is shrunken.
 - **Decision rule:** a feature is **supported** for a response if its two-stage
-  q-value (Benjamini-Hochberg across the five features) is below `q_cut` **and** its
-  one-stage p-value is below `p_cut` with the same sign. The Combine features
-  **add** to a baseline only if the 90% interval for the improvement in
+  q-value (Benjamini-Hochberg across the four features) is below `q_cut` **and** its
+  one-stage p-value is below `p_cut` with the same sign, **with all the
+  controls held fixed**. Tracking features **add** to a baseline only if the 90% interval for the improvement in
   leave-one-player-out prediction error excludes zero.
+- **Changed after the first results were seen (December 26):** production was added to
+  the two-stage and prediction models, the official split was separated from the
+  tracking features, and the verdict moved from "alone" to the adjusted models.
+- **Changed again (December 27):** the sample is now true edge rushers only (set in
+  step 5). Players who rush mostly from inside are left out.
+- **Changed again (December 28):** the official 10-yard split is now a control, not a
+  tested feature. It is held fixed in the verdict models and is part of the prediction
+  baseline. Players without a split drop out of those models, so the version with only
+  weight and production held fixed is still shown.
 - **Sensitivity:** team removed from the response, and draft slot (the part not
   explained by size and athletic measures) held fixed.
 
@@ -46,8 +57,9 @@ cfg <- list(
   q_cut = 0.10,
   p_cut = 0.10,
   n_boot = 2000,
-  baseline_terms = c("weight_z", "forty_z"),
-  extended_terms = c("forty_top_speed_z", "ten_yd_split_z", "pr_speed5_z"),
+  baseline_terms = c("weight_z", "forty_z", "ngs_college_production_score_z",
+                     "ten_yd_split_z"),                      # all official measures
+  tracking_terms = c("forty_top_speed_z", "pr_speed5_z"),
   seed = 2027
 )
 cfg$cache_dir <- file.path(cfg$data_dir, "cache_pass_rush")
@@ -75,15 +87,13 @@ step3   <- readRDS(file.path(cfg$cache_dir, "player_traits.rds"))
 snap    <- readRDS(file.path(cfg$cache_dir, "snap_traits.rds"))
 
 feature_names <- combine$feature_names
-z_cols <- paste0(c(feature_names, "weight", "forty", "draft_unexplained"), "_z")
-
-prod_scores <- read_bdb("combine_results.csv", c("nfl_id", "ngs_college_production_score"))
+z_cols <- paste0(c(feature_names, "weight", "forty", "draft_unexplained",
+                   "ngs_college_production_score", "ten_yd_split"), "_z")
 
 player_data <- combine$features %>%
   filter(in_game_sample) %>%
   inner_join(select(step3$player_traits, nfl_id, snaps, starts_with("blup_")),
-             by = "nfl_id") #%>% 
-  #left_join(prod_scores, by="nfl_id")
+             by = "nfl_id")
 
 tibble(players = nrow(player_data),
        median_snaps = median(player_data$snaps),
@@ -99,12 +109,17 @@ player_data %>%
 ## 2. Two-stage screens
 
 For each response and feature: the player's BLUP regressed on the feature (a
-z-score), alone, with weight, and with the unexplained part of draft slot. The
+z-score), alone, with weight, with weight and college production, with all the
+controls (adding the 10-yard split), and with the unexplained part of draft slot.
+(That draft residual already has production and the split removed from it, so it does
+not control for them.) The
 effect is shown per standard deviation of the feature, in standard deviations of
 the response; `t` is the number to compare with step 3.
 
 ```{r screens}
 adjust_sets <- list(alone = character(0), with_weight = "weight_z",
+                    with_weight_prod = c("weight_z", "ngs_college_production_score_z"),
+                    with_controls = c("weight_z", "ngs_college_production_score_z", "ten_yd_split_z"),
                     with_draft = "draft_unexplained_z")
 
 screen_one <- function(data, response_col, feature, adjust_terms) {
@@ -169,6 +184,16 @@ screens %>%
   theme_bw(base_size = 8)
 
 screens %>%
+  filter(adjust == "with_controls") %>%
+  mutate(response = unname(cfg$responses[response])) %>%
+  ggplot(aes(effect_sd, feature)) +
+  geom_vline(xintercept = 0, linetype = "dashed") +
+  geom_pointrange(aes(xmin = low, xmax = high)) +
+  facet_wrap(~ response, ncol = 3) +
+  labs(x = "Effect of +1 SD of the feature (SDs of the response, 95% interval)", y = NULL, subtitle="with weight, college production and the 10-yard split") +
+  theme_bw(base_size = 8)
+
+screens %>%
   filter(adjust == "with_draft") %>%
   mutate(response = unname(cfg$responses[response])) %>%
   ggplot(aes(effect_sd, feature)) +
@@ -186,13 +211,13 @@ the game. The feature is a player-level predictor.
 
 ```{r one-stage}
 snap_model_data <- snap %>%
-  inner_join(select(player_data, nfl_id, all_of(z_cols), ngs_college_production_score), by = "nfl_id") %>%
+  inner_join(select(player_data, nfl_id, all_of(z_cols)), by = "nfl_id") %>%
   mutate(season = factor(season))
 
 one_stage <- function(response, feature, adjust_terms) {
   fz <- paste0(feature, "_z")
   adjust_terms <- setdiff(adjust_terms, fz)
-  controls <- c("y_offset", "depth0", "down", "yards_to_go", "season", "ngs_college_production_score")
+  controls <- c("y_offset", "depth0", "down", "yards_to_go", "season")
   d <- snap_model_data[complete.cases(snap_model_data[, c(response, fz, adjust_terms, controls)]), ]
   controls <- controls[sapply(controls, function(v) n_distinct(d[[v]]) > 1)]
   if (n_distinct(d$nfl_id) < 10 || sd(d[[fz]]) == 0 || sd(d[[response]]) == 0) return(NULL)
@@ -209,7 +234,7 @@ one_stage <- function(response, feature, adjust_terms) {
 }
 
 grid1 <- expand.grid(response = names(cfg$responses), feature = feature_names,
-                     adjust = c("alone", "with_weight"), stringsAsFactors = FALSE)
+                     adjust = c("alone", "with_weight", "with_weight_prod", "with_controls"), stringsAsFactors = FALSE)
 one <- bind_rows(lapply(seq_len(nrow(grid1)), function(i) {
   out <- one_stage(grid1$response[i], grid1$feature[i], adjust_sets[[grid1$adjust[i]]])
   if (is.null(out)) NULL else cbind(grid1[i, ], out)
@@ -218,7 +243,7 @@ one <- bind_rows(lapply(seq_len(nrow(grid1)), function(i) {
 if (nrow(one) == 0) one <- tibble(response = character(), feature = character(), adjust = character(), players = integer(), snaps = integer(), one_stage_t = numeric(), one_stage_p = numeric(), one_stage_effect = numeric())
 
 comparison <- screens %>%
-  filter(adjust %in% c("alone", "with_weight")) %>%
+  filter(adjust %in% c("alone", "with_weight", "with_weight_prod", "with_controls")) %>%
   select(response, feature, adjust, two_stage_t = t, two_stage_p = p, q) %>%
   left_join(one, by = c("response", "feature", "adjust")) %>%
   mutate(same_sign = sign(two_stage_t) == sign(one_stage_t))
@@ -237,8 +262,10 @@ comparison %>%
 
 Leave-one-player-out prediction. Each player is predicted from a model fitted
 to everyone else. The interval is a paired bootstrap over players of the
-difference in squared error (positive means the Combine features predict
-better).
+difference in squared error (positive means the added features predict better).
+The baseline is every official control: weight, the official 40, college production and
+the 10-yard split. A second row leaves the split out of the baseline, on the same
+players, to show whether the answer depends on it.
 
 ```{r prediction}
 # keep only terms that exist and vary
@@ -247,11 +274,11 @@ usable_terms <- function(data, terms) {
                  sum(!is.na(data[[v]])) >= 10 && sd(data[[v]], na.rm = TRUE) > 0)]
 }
 
-loo_compare <- function(data, response, base_terms, ext_terms) {
+loo_compare <- function(data, response, base_terms, ext_terms, same_players = NULL) {
   base_terms <- usable_terms(data, base_terms)
   ext_terms  <- usable_terms(data, ext_terms)
   if (length(ext_terms) == 0 || !response %in% names(data)) return(NULL)
-  need <- c(response, base_terms, ext_terms)
+  need <- unique(c(response, base_terms, ext_terms, same_players))
   d <- data[complete.cases(data[, need]), ]
   n <- nrow(d)
   if (n < 15) return(NULL)
@@ -264,34 +291,40 @@ loo_compare <- function(data, response, base_terms, ext_terms) {
   diffs <- replicate(cfg$n_boot, { i <- sample(n, replace = TRUE); mean(se0[i]) - mean(se1[i]) })
   sst <- sum((d[[response]] - mean(d[[response]]))^2)
   tibble(players = n,
-         r2_baseline = 1 - sum(se0) / sst, r2_with_combine = 1 - sum(se1) / sst,
+         r2_baseline = 1 - sum(se0) / sst, r2_with_added = 1 - sum(se1) / sst,
          improvement_low = unname(quantile(diffs, 0.05)),
          improvement_high = unname(quantile(diffs, 0.95)),
-         combine_helps = unname(quantile(diffs, 0.05)) > 0)
+         added_helps = unname(quantile(diffs, 0.05)) > 0)
 }
 
-pred_grid <- expand.grid(response = names(cfg$responses),
-                         baseline = c("weight only", "weight + official 40"),
+pred_sets <- list(
+  "tracking added to baseline" = list(base = cfg$baseline_terms, add = cfg$tracking_terms),
+  "tracking added to baseline without the split" =
+    list(base = setdiff(cfg$baseline_terms, "ten_yd_split_z"), add = cfg$tracking_terms)
+)
+all_terms <- c(cfg$baseline_terms, cfg$tracking_terms)
+
+pred_grid <- expand.grid(response = names(cfg$responses), comparison = names(pred_sets),
                          stringsAsFactors = FALSE)
 pred <- bind_rows(lapply(seq_len(nrow(pred_grid)), function(i) {
-  base <- if (pred_grid$baseline[i] == "weight only") "weight_z" else cfg$baseline_terms
-  out <- loo_compare(player_data, paste0("blup_", pred_grid$response[i]), base,
-                     cfg$extended_terms)
+  set <- pred_sets[[pred_grid$comparison[i]]]
+  out <- loo_compare(player_data, paste0("blup_", pred_grid$response[i]), set$base,
+                     set$add, same_players = all_terms)
   if (is.null(out)) NULL else cbind(pred_grid[i, ], out)
 }))
 
 if (nrow(pred) == 0) {
-  pred <- tibble(response = character(), baseline = character(), players = integer(),
-                 r2_baseline = numeric(), r2_with_combine = numeric(),
+  pred <- tibble(response = character(), comparison = character(), players = integer(),
+                 r2_baseline = numeric(), r2_with_added = numeric(),
                  improvement_low = numeric(), improvement_high = numeric(),
-                 combine_helps = logical())
+                 added_helps = logical())
   message("Too few complete players for the prediction comparison.")
 }
 
 pred %>%
   mutate(response = unname(cfg$responses[response]),
          across(where(is.numeric), ~ round(.x, 3))) %>%
-  show_table(caption = "Leave-one-player-out prediction: baseline vs. baseline + Combine tracking features")
+  show_table(caption = "Leave-one-player-out prediction: baseline = weight, official 40, college production, 10-yard split")
 ```
 
 ## 5. Sensitivity
@@ -317,9 +350,19 @@ bind_rows(
 
 ## 6. Verdict
 
+Counts use the models with all the controls held fixed. The "alone" and "weight and
+production" counts are shown only for comparison.
+
 ```{r verdict}
+other_counts <- comparison %>%
+  filter(adjust %in% c("alone", "with_weight_prod")) %>%
+  group_by(response, adjust) %>%
+  summarise(supported = sum(q < cfg$q_cut & one_stage_p < cfg$p_cut & same_sign),
+            .groups = "drop") %>%
+  pivot_wider(names_from = adjust, values_from = supported, names_prefix = "supported_")
+
 verdict <- comparison %>%
-  filter(adjust %in% c("alone")) %>%
+  filter(adjust == "with_controls") %>%
   mutate(supported = q < cfg$q_cut & one_stage_p < cfg$p_cut & same_sign) %>%
   group_by(response) %>%
   arrange(two_stage_p, .by_group = TRUE) %>%
@@ -331,8 +374,9 @@ verdict <- comparison %>%
     features_supported = sum(supported),
     which_supported = paste(feature[supported], collapse = ", "),
     .groups = "drop") %>%
-  left_join(pred %>% filter(baseline == "weight + official 40") %>%
-              select(response, combine_helps_beyond_baseline = combine_helps),
+  left_join(other_counts, by = "response") %>%
+  left_join(pred %>% filter(comparison == "tracking added to baseline") %>%
+              select(response, tracking_helps_prediction = added_helps),
             by = "response") %>%
   mutate(response = unname(cfg$responses[response]))
 

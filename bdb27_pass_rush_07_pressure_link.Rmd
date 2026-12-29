@@ -1,0 +1,276 @@
+---
+title: "BDB 2027 Pass Rush, Step 7: Do the Rush Traits Go With Pressure?"
+output: pdf_document
+header-includes:
+  - \usepackage{longtable}
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE)
+```
+
+## Purpose
+
+Steps 3 to 6 ask which rush traits belong to a player and whether the Combine
+predicts them. This step asks whether the traits matter: do rushers who are faster
+at 1 second, move more toward the center, or bend more also create more pressure?
+
+**The plan below was fixed on 2026-12-27, before any trait was compared with pressure.**
+
+- **Snaps:** every edge-aligned rush, including those shorter than 2 seconds. The trait
+  comes from other games, so the snap itself does not need a measured path.
+- **Outcome:** a pressure on that snap. Snaps with an unblocked pressure are dropped.
+- **Predictor:** the player's trait averaged over his **other games** only, adjusted for
+  alignment and situation and shrunk toward the group. A play's own speed never helps
+  predict its own pressure.
+- **Held fixed:** alignment, depth, down, distance, season and weight, with random
+  effects for player and game.
+- **Order:** speed at 1 second is the main test, net movement toward center is
+  secondary, and bend beyond speed is exploratory.
+- **Rule:** a trait is **supported** if p < 0.05 in the snap model and the split-games
+  check has the same sign with a shuffle p < 0.10.
+- **Sensitivity:** rushes of 2 seconds or more only; unblocked pressures counted;
+  offense added; team removed from the trait; draft slot and college production held fixed.
+
+**Changed after the first results were seen (December 27):** the sample is now true edge
+rushers only (set in step 5). The rule and models are unchanged.
+
+This is an association. Pressure also depends on coverage, the blocker and how long
+the quarterback holds the ball, none of which is fully measured here.
+
+## 0. Configuration
+
+```{r config}
+# the first folder that exists is used, so the notebook runs on both machines
+data_dirs <- c("/Users/shanefaberman/Downloads/nfl-big-data-bowl-2027",
+               "/Users/aryakumar/Documents/BigDataBowl2027/nfl-big-data-bowl-2027")
+cfg <- list(
+  data_dir = data_dirs[dir.exists(data_dirs)][1],
+  traits = c(speed_1s = "Speed at 1 s (main)",
+             lateral_h = "Net movement toward center (secondary)",
+             bend_given_speed = "Bend beyond speed (exploratory)"),
+  min_other_snaps = 20,    # snaps needed in a player's other games
+  min_half_snaps = 20,     # snaps needed in each half of the split-games check
+  n_split = 200,
+  n_shuffle = 2000,
+  p_cut = 0.05,
+  shuffle_cut = 0.10,
+  cores = 4,
+  seed = 2027
+)
+cfg$cache_dir <- file.path(cfg$data_dir, "cache_pass_rush")
+set.seed(cfg$seed)
+```
+
+```{r libraries}
+library(dplyr)
+library(tidyr)
+library(knitr)
+library(ggplot2)
+
+source("bdb27_pass_rush_helpers.R")
+```
+
+## 1. Load
+
+```{r load}
+need <- c("snaps.rds", "path_classes.rds", "snap_traits.rds", "combine_features.rds")
+for (f in need) {
+  if (!file.exists(file.path(cfg$cache_dir, f))) stop("Missing ", f, ". Run steps 1 to 5 first.")
+}
+rush     <- readRDS(file.path(cfg$cache_dir, "snaps.rds"))$rush
+paths    <- readRDS(file.path(cfg$cache_dir, "path_classes.rds"))$features
+snap_tr  <- readRDS(file.path(cfg$cache_dir, "snap_traits.rds"))
+features <- readRDS(file.path(cfg$cache_dir, "combine_features.rds"))$features %>%
+  filter(in_game_sample)
+
+rushes <- rush %>%
+  filter(lined_up_position == "EDGE") %>%
+  semi_join(features, by = "nfl_id") %>%
+  select(all_of(keys), team_abbr, possession_team, season, down, yards_to_go,
+         pressure, unblocked_pressure) %>%
+  inner_join(select(paths, all_of(keys), y_offset, depth0), by = keys) %>%
+  left_join(select(features, nfl_id, weight_z, log_pick,
+                   production_z = ngs_college_production_score_z), by = "nfl_id") %>%
+  mutate(unblocked = pressure & unblocked_pressure %in% 1,
+         season = factor(season), down = factor(down),
+         yards_to_go = pmin(yards_to_go, 15),
+         pick_z = as.numeric(scale(log_pick)),
+         y_z = as.numeric(scale(y_offset)), depth_z = as.numeric(scale(depth0)),
+         togo_z = as.numeric(scale(yards_to_go)))
+stopifnot(!anyDuplicated(rushes[keys]))
+rushes$full_rush <- paste(rushes$game_id, rushes$play_id, rushes$nfl_id) %in%
+  paste(snap_tr$game_id, snap_tr$play_id, snap_tr$nfl_id)
+
+rushes %>%
+  summarise(rushes = n(), players = n_distinct(nfl_id), games = n_distinct(game_id),
+            pressures = sum(pressure), unblocked_dropped = sum(unblocked),
+            pressure_rate = round(mean(pressure[!unblocked]), 3),
+            share_2_seconds = round(mean(full_rush), 3)) %>%
+  show_table(caption = "Rushes in the analysis")
+```
+
+## 2. Each player's trait from his other games
+
+```{r other-games}
+adjust_trait <- function(trait, with_team) {
+  d <- snap_tr %>% mutate(season = factor(season), down = factor(down))
+  rhs <- c("y_offset", "depth0", "down", "yards_to_go", "season", if (with_team) "team_abbr")
+  unname(resid(lm(reformulate(rhs, trait), data = d, na.action = na.exclude)))
+}
+
+#' For every player and game: his shrunken trait average over all other games.
+#' Also returns his average over all games, whose spread sets the "1 SD" unit.
+other_games <- function(trait, with_team = FALSE) {
+  d <- tibble(nfl_id = snap_tr$nfl_id, game_id = snap_tr$game_id,
+              x = adjust_trait(trait, with_team)) %>%
+    filter(!is.na(x), nfl_id %in% features$nfl_id)
+  vc <- as.data.frame(lme4::VarCorr(lme4::lmer(x ~ 1 + (1 | nfl_id) + (1 | game_id), d)))
+  v <- setNames(vc$vcov, vc$grp)
+  k <- (v[["Residual"]] + v[["game_id"]]) / v[["nfl_id"]]    # snaps worth of shrinkage
+  tot <- d %>% group_by(nfl_id) %>% summarise(sx = sum(x), n = n(), .groups = "drop")
+  sd_player <- sd(tot$sx / (tot$n + k))
+  per_game <- d %>% group_by(nfl_id, game_id) %>%
+    summarise(gx = sum(x), gn = n(), .groups = "drop")
+  rushes %>% distinct(nfl_id, game_id) %>%
+    left_join(tot, by = "nfl_id") %>%
+    left_join(per_game, by = c("nfl_id", "game_id")) %>%
+    mutate(gx = coalesce(gx, 0), gn = coalesce(gn, 0L), other_n = n - gn,
+           trait_z = if_else(other_n >= cfg$min_other_snaps,
+                             (sx - gx) / (other_n + k) / sd_player, NA_real_)) %>%
+    select(nfl_id, game_id, trait_z)
+}
+```
+
+## 3. Snap model
+
+Logistic mixed model. The effect is per standard deviation of the trait across players.
+
+```{r snap-model}
+fit_one <- function(trait, version) {
+  d <- rushes %>%
+    left_join(other_games(trait, with_team = version == "team removed from trait"),
+              by = c("nfl_id", "game_id")) %>%
+    filter(!is.na(trait_z))
+  if (version != "unblocked pressures counted") d <- filter(d, !unblocked)
+  if (version == "2-second rushes only") d <- filter(d, full_rush)
+  terms <- c("trait_z", "y_z", "depth_z", "down", "togo_z", "season", "weight_z",
+             "(1 | nfl_id)", "(1 | game_id)")
+  if (version == "offense added") terms <- c(terms, "(1 | possession_team)")
+  if (version == "draft slot and production held fixed") terms <- c(terms, "pick_z", "production_z")
+  d <- d[complete.cases(d[, c("y_z", "depth_z", "down", "togo_z", "weight_z")]), ]
+  fit <- lme4::glmer(reformulate(terms, "pressure"), data = d, family = binomial,
+                     control = lme4::glmerControl(optimizer = "bobyqa",
+                                                  optCtrl = list(maxfun = 1e5)))
+  co <- coef(summary(fit))["trait_z", ]
+  base <- mean(d$pressure)
+  pts <- function(b) 100 * (plogis(qlogis(base) + b) - base)
+  tibble(trait = trait, version = version, rushes = nrow(d), players = n_distinct(d$nfl_id),
+         odds_ratio = exp(co[[1]]), or_low = exp(co[[1]] - 1.96 * co[[2]]),
+         or_high = exp(co[[1]] + 1.96 * co[[2]]),
+         points = pts(co[[1]]), points_low = pts(co[[1]] - 1.96 * co[[2]]),
+         points_high = pts(co[[1]] + 1.96 * co[[2]]), p = co[[4]],
+         converged = is.null(fit@optinfo$conv$lme4$messages) || lme4::isSingular(fit))
+}
+
+versions <- c("main", "2-second rushes only", "unblocked pressures counted", "offense added",
+              "team removed from trait", "draft slot and production held fixed")
+grid <- expand.grid(trait = names(cfg$traits), version = versions, stringsAsFactors = FALSE)
+fits <- parallel::mclapply(seq_len(nrow(grid)),
+                           function(i) fit_one(grid$trait[i], grid$version[i]),
+                           mc.cores = cfg$cores)
+failed <- vapply(fits, inherits, logical(1), what = "try-error")
+if (any(failed)) stop("Model failed: ", fits[[which(failed)[1]]])
+fits <- bind_rows(fits)
+
+fits %>%
+  mutate(trait = unname(cfg$traits[trait]), across(c(odds_ratio, or_low, or_high), ~ round(.x, 2)),
+         across(starts_with("points"), ~ round(.x, 1)), p = signif(p, 2)) %>%
+  arrange(match(version, versions)) %>%
+  show_table(caption = "Pressure and the trait from other games (points = change in pressure rate per +1 SD)",
+             longtable = TRUE)
+```
+
+## 4. Split-games check
+
+Each player's games are split into random halves. His trait in one half is compared with
+his pressure rate in the other, both with weight removed. Shuffling the traits across
+players shows how large a correlation chance alone produces.
+
+```{r split-games}
+pressure_adj <- rushes %>% filter(!unblocked) %>%
+  tidyr::drop_na(y_z, depth_z, down, togo_z)
+pressure_adj$adj <- resid(lm(pressure ~ y_z + depth_z + down + togo_z + season,
+                             data = mutate(pressure_adj, pressure = as.numeric(pressure))))
+
+split_check <- function(trait) {
+  set.seed(cfg$seed)
+  tr <- tibble(nfl_id = snap_tr$nfl_id, game_id = snap_tr$game_id, x = adjust_trait(trait, FALSE)) %>%
+    filter(!is.na(x), nfl_id %in% features$nfl_id) %>%
+    group_by(nfl_id, game_id) %>% summarise(sx = sum(x), nx = n(), .groups = "drop")
+  pr <- pressure_adj %>% group_by(nfl_id, game_id) %>%
+    summarise(sp = sum(adj), np = n(), .groups = "drop")
+  g <- full_join(tr, pr, by = c("nfl_id", "game_id")) %>%
+    mutate(across(c(sx, nx, sp, np), ~ coalesce(as.numeric(.x), 0)))
+  ids <- sort(unique(g$nfl_id)); pid <- factor(g$nfl_id, levels = ids)
+  w <- features$weight_z[match(ids, features$nfl_id)]
+  A <- B <- matrix(NA_real_, length(ids), cfg$n_split)
+  sum_by <- function(v) as.numeric(rowsum(v, pid)[, 1])
+  for (s in seq_len(cfg$n_split)) {
+    first <- ave(runif(nrow(g)), g$nfl_id, FUN = function(u) rank(u) %% 2) == 1
+    nx <- sum_by(g$nx * first); np <- sum_by(g$np * !first)
+    ok <- nx >= cfg$min_half_snaps & np >= cfg$min_half_snaps
+    a <- sum_by(g$sx * first)[ok] / nx[ok]; b <- sum_by(g$sp * !first)[ok] / np[ok]
+    A[ok, s] <- resid(lm(a ~ w[ok])); B[ok, s] <- resid(lm(b ~ w[ok]))
+  }
+  med_r <- function(M) median(vapply(seq_len(ncol(M)), function(s)
+    cor(M[, s], B[, s], use = "complete.obs"), numeric(1)))
+  r <- vapply(seq_len(cfg$n_split), function(s) cor(A[, s], B[, s], use = "complete.obs"), numeric(1))
+  null <- replicate(cfg$n_shuffle, med_r(A[sample(nrow(A)), , drop = FALSE]))
+  tibble(trait = trait, players = median(colSums(!is.na(A))), r_median = median(r),
+         r_5th = quantile(r, 0.05), r_95th = quantile(r, 0.95),
+         p_shuffle = (1 + sum(abs(null) >= abs(median(r)))) / (cfg$n_shuffle + 1))
+}
+split_results <- bind_rows(parallel::mclapply(names(cfg$traits), split_check, mc.cores = 3))
+
+split_results %>%
+  mutate(trait = unname(cfg$traits[trait]), across(starts_with("r_"), ~ round(.x, 2)),
+         p_shuffle = signif(p_shuffle, 2)) %>%
+  show_table(caption = "Trait in one half of games vs. pressure in the other half")
+```
+
+## 5. Verdict
+
+```{r verdict}
+fits %>%
+  filter(version == "main") %>%
+  left_join(select(split_results, trait, r_median, p_shuffle), by = "trait") %>%
+  mutate(supported = p < cfg$p_cut & p_shuffle < cfg$shuffle_cut &
+           sign(log(odds_ratio)) == sign(r_median)) %>%
+  transmute(trait = unname(cfg$traits[trait]), odds_ratio = round(odds_ratio, 2),
+            points = round(points, 1), p = signif(p, 2), split_r = round(r_median, 2),
+            p_shuffle = signif(p_shuffle, 2), supported) %>%
+  show_table(caption = "Verdict under the preset rule")
+```
+
+```{r scatter, fig.width=8, fig.height=3.2}
+player_trait <- bind_rows(lapply(names(cfg$traits), function(tr) {
+  tibble(nfl_id = snap_tr$nfl_id, x = adjust_trait(tr, FALSE)) %>%
+    group_by(nfl_id) %>% summarise(value = mean(x, na.rm = TRUE), .groups = "drop") %>%
+    mutate(trait = cfg$traits[[tr]])
+}))
+pressure_adj %>% group_by(nfl_id) %>%
+  summarise(pressure_rate = 100 * mean(pressure), rushes = n(), .groups = "drop") %>%
+  inner_join(player_trait, by = "nfl_id") %>%
+  mutate(trait = factor(trait, levels = cfg$traits)) %>%
+  ggplot(aes(value, pressure_rate, size = rushes)) +
+  geom_point(alpha = 0.6) +
+  facet_wrap(~ trait, scales = "free_x") +
+  labs(x = "Player average, adjusted for alignment and situation", y = "Pressure rate (%)",
+       size = "Rushes", subtitle = "One point per rusher, all games; description only, not the test") +
+  theme_bw(base_size = 8)
+```
+
+```{r session}
+sessionInfo()
+```
