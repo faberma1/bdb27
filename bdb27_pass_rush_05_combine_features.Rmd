@@ -22,13 +22,14 @@ The features, and why each was chosen:
 |---|---|---|
 | `forty_top_speed` | tracking, 40-yard dash | repeats at 0.94 across attempts; matches official times at 0.93 |
 | `forty_t10_30` | tracking, 40-yard dash | time between 10 and 30 yards, independent of the clock start; repeats at 0.95 |
-| `ten_yd_split` | official | the first 10 yards (the tracked split fails because of the clock start) |
 | `pr_speed5` | tracking, pass rush drill | speed over the first 5 yards of path; repeats at 0.64 |
 | `pr_turn_deg` | tracking, pass rush drill | total heading change through the arc; repeats at 0.46 (exploratory) |
 
 `forty_top_speed` and `forty_t10_30` are almost the same measure, so no model
-will use both. Size (height, weight, arm length), the official 40, vertical and
-broad jump are kept as controls and baselines. Agility drills with a single
+will use both. Size (height, weight, arm length), the official 40, the official
+10-yard split, vertical, broad jump and college production are kept as controls and
+baselines. The split is a standard Combine time, not a tracking measure, so it is held
+fixed rather than tested (the tracked split fails because of the clock start). Agility drills with a single
 attempt are left out because their reliability is unknown.
 
 **Sample (changed December 27, after the first results were seen):** the game-trait
@@ -190,8 +191,8 @@ sample_feats %>%
 
 Draft position partly reflects athleticism, so entering it directly would
 absorb some of the Combine effect. This is the part of a player's draft slot
-(on the log scale) that his size, vertical and broad jump do not explain: film,
-college production and team need.
+(on the log scale) that his size, vertical, broad jump, 10-yard split and college
+production do not explain: film and team need.
 
 ```{r draft}
 predictors <- c("height", "weight", "arm_length", "vertical", "broad_jump","ngs_college_production_score", "ten_yd_split")
