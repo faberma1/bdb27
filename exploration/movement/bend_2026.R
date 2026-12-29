@@ -11,6 +11,7 @@ past<-readRDS(paste0(D,"snaps.rds"))$rush%>%filter(lined_up_position=="EDGE",!(p
 x<-read.csv(paste0(I,"ext_players.csv"))%>%filter(!is.na(nfl_id),!is.na(pfr_id))%>%transmute(nfl_id=as.integer(as.numeric(nfl_id)),pfr=pfr_id)%>%distinct(nfl_id,.keep_all=TRUE)
 sn<-read.csv(paste0(I,"snap26.csv"))%>%filter(game_type=="REG",defense_snaps>0)%>%distinct(game_id,pfr_player_id,.keep_all=TRUE)
 z<-read.csv(paste0(I,"pfr26.csv"))%>%distinct(game_id,pfr_player_id,.keep_all=TRUE)%>%select(game_id,pfr_player_id,def_pressures)
+sn<-filter(sn,game_id%in%(count(z,game_id)%>%filter(n>=15)%>%pull(game_id))) # games with no or partial pressure stats are dropped, not counted as zero pressure
 s<-left_join(sn,z,by=c("game_id","pfr_player_id"))%>%group_by(pfr=pfr_player_id)%>%summarise(n26=sum(defense_snaps),p26=100*sum(coalesce(def_pressures,0))/n26,team=last(team))
 a<-f%>%inner_join(p,by="nfl_id")%>%left_join(sh,by="nfl_id")%>%left_join(past,by="nfl_id")%>%left_join(x,by="nfl_id")%>%left_join(s,by="pfr")
 cat("weeks",range(sn$week),"| true edge",sum(a$share>=.7),"| no 2026 id",sum(is.na(a$pfr[a$share>=.7])),"| no 2026 snaps",sum(is.na(a$n26[a$share>=.7])),"| under 150",sum(a$n26[a$share>=.7]<150,na.rm=TRUE),"\n")

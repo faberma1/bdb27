@@ -19,6 +19,14 @@ Run everything from the **project folder**, the one that contains `bdb27/`,
 - The R scripts read the caches the notebooks save in
   `nfl-big-data-bowl-2027/cache_pass_rush/`. `hoop.R` needs the `lmerTest` package.
 
+## Build the inputs first
+
+    python bdb27/exploration/build_inputs.py outputs/intermediate
+
+This downloads the public nflverse files and extracts the four-bag drill tracking that
+the scripts below read. It needs `nflreadpy`. 2026 data stops at week 16, the last week
+the analyses used. Files that already exist are kept unless you add `--refresh`.
+
 ## What each folder does
 
 | Folder | Question | Scripts, in order |
@@ -35,13 +43,14 @@ Run everything from the **project folder**, the one that contains `bdb27/`,
 
 - `outputs/missed_sacks/rush_events.parquet` is a copy of `ms_r2.parquet`, which
   `ms4.py` writes. Copy it by hand.
-- Some inputs were downloaded or built with one-off commands that were not saved as
-  scripts: `bag.parquet`, `lb_combine`, `lb_pfr18`, `lb_snap18`, `pfr26` and `snap26`
-  (public nflverse data, except `bag.parquet`, which is four-bag Combine tracking).
-  A fresh copy of the repo cannot rerun everything until those are added.
+- Public 2026 pressure counts are missing or incomplete for some games. Scripts that
+  compute 2026 pressure per snap use only games with at least 15 defenders listed.
+  Before December 28 those games were wrongly counted as zero pressure.
 - `game_traits.py` output (`gt<season>.parquet`) belongs in `outputs/reliability/`.
 - Use `reliability_fixed.csv` (from `checks.py`), not `reliability.csv`
   (from `reliability.py`), which it replaced.
 - `film_list.py` only builds a list of plays to review. No result depends on it.
-- `gap.R`, `gap2.R` and `hoop.R` use the older 42-player sample if the cached
-  `combine_features.rds` was built before the true-edge change in step 5.
+- `gap.R`, `gap2.R`, `bag3.R` and `hoop.R` were first run on the older 42-player sample.
+  With the current step 5 they use the 37 true edge rushers, so some numbers differ.
+- The drill reliability and weight results now live in the step 8 notebook. The scripts in
+  `reliability/` are the original versions and give the same numbers.

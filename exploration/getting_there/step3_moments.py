@@ -22,7 +22,7 @@ p["a"]=ns["res"](p,"y",False);A=p.groupby("nfl_id").agg(y=("a","mean"),n=("a","s
 # 2026
 f=S+"/snap26.parquet"
 if not os.path.exists(f):nfl.load_snap_counts([2026]).write_parquet(f)
-sn=pd.read_parquet(f);sn=sn[(sn.game_type=="REG")&(sn.defense_snaps>0)].drop_duplicates(["game_id","pfr_player_id"]);z=pd.read_parquet(S+"/pfr26.parquet").drop_duplicates(["game_id","pfr_player_id"])
+sn=pd.read_parquet(f);sn=sn[(sn.game_type=="REG")&(sn.defense_snaps>0)].drop_duplicates(["game_id","pfr_player_id"]);z=pd.read_parquet(S+"/pfr26.parquet").drop_duplicates(["game_id","pfr_player_id"]);full=z.groupby("game_id").size();sn=sn[sn.game_id.isin(full[full>=15].index)]  # games with no or partial pressure stats are dropped, not counted as zero pressure
 sn=sn.merge(z[["game_id","pfr_player_id","def_pressures"]],on=["game_id","pfr_player_id"],how="left").fillna({"def_pressures":0}).groupby("pfr_player_id")[["def_pressures","defense_snaps"]].sum();ids=pd.read_parquet(S+"/ext_players.parquet").dropna(subset=["nfl_id","pfr_id"]);ids=dict(zip(ids.nfl_id.astype(float).astype(int),ids.pfr_id))
 C=pd.DataFrame(index=true);C["n"]=C.index.map(ids).map(sn.defense_snaps);C["y"]=100*C.index.map(ids).map(sn.def_pressures)/C.n;C=C[C.n>=150];C["v"]=100**2*.06/C.n
 j=A.join(C,rsuffix="26",how="inner");print("old vs 2026 pressure rate r",round(j.y.corr(j.y26),2),"n",len(j))
