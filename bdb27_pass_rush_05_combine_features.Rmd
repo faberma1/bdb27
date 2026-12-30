@@ -88,10 +88,11 @@ trait_ids <- intersect(inventory$trait_ids,
 ```
 
 ```{r sample-change}
+# filtered these out in step 3 now so it is empty
 edge_share %>%
   filter(nfl_id %in% inventory$trait_ids, edge_share < cfg$min_edge_share) %>%
   left_join(select(players, nfl_id, display_name, nfl_position), by = "nfl_id") %>%
-  transmute(display_name, nfl_position, rushes, edge_share = round(edge_share, 2)) %>%
+  transmute(display_name, nfl_id,nfl_position, rushes, edge_share = round(edge_share, 2)) %>%
   arrange(edge_share) %>%
   show_table(caption = "Players left out because they rush mostly from inside")
 ```

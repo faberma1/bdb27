@@ -135,7 +135,10 @@ snaps <- snaps %>% left_join(bend, by = keys)
 # These two versions remove that: the turn rate itself, and the bend left over
 # after accounting for the rusher's own speed.
 snaps <- snaps %>%
-  mutate(turn_rate = if_else(peak_speed > 0, peak_lat_acc / peak_speed, NA_real_))
+  mutate(turn_rate = if_else(peak_speed > 0, peak_lat_acc / peak_speed, NA_real_)) %>% 
+  # later we found players who were IDLs but lined up on the edge sometimes
+  # filtering them out because they didnt meet the min edge share requirements 
+  filter(!(nfl_id %in% c(56078, 57160, 56497, 55995, 55911)))
 snaps$bend_given_speed <- unname(resid(
   lm(peak_lat_acc ~ peak_speed, data = snaps, na.action = na.exclude)))
 ```
